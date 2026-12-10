@@ -10,6 +10,7 @@ import { createGoogleWorkspace, GOOGLE_ACCOUNTS, GOOGLE_CONNECT, googleStore } f
 import { socketHandler } from "./websocket.mjs";
 import pg from "pg";
 import { mintIdentityJwt } from "@every-app/sdk/internal";
+import { createMcpOAuth, MCP_AUTHORIZE, oauthStore, parseMcpRedirects } from "./mcp-oauth.mjs";
 import { authenticateMcp, MCP_ROUTE, MCP_SETTINGS, mcpSettings, mcpStore, mcpUnauthorized } from "./openseo-mcp.mjs";
 import { handleGatewayRequest } from "../../../packages/perimeter/src/gateway.ts";
 import { clearSession, createOidc, readCookie } from "./oidc.mjs";
@@ -123,7 +124,7 @@ async function fetchApp(request, app) {
 }
 
 export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db),
-    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, transferEnabled = false }) {
+    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false }) {
   const issuer = `https://${baseHost}`;
   const seoApp = apps.get(`${OPENSEO_ID}.${baseHost}`);
   const google = seoApp && createGoogleWorkspace({ values: providerValues, portalOrigin: issuer,
@@ -135,6 +136,9 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     listTransferMembers: transferEnabled ? () => db.openseoTransferMembers(settings.issuer) : null,
     fetchUpstream,
   }) : null;
+  const mcpOAuth = seoApp && settings && provider && createMcpOAuth({
+    origin: issuer, memberIssuer: settings.issuer, redirects: mcpRedirects, store: mcpOAuthDb,
+  });
   let mcpActive = 0;
   return async (request, healthProbe = false, upgradeTo = null) => {
     const url = new URL(request.url);
@@ -150,18 +154,22 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       return providerProxy ? providerProxy(request) : new Response(null, { status: 404 });
     }
     if (!PROXIED_METHODS.has(request.method)) return new Response(null, { status: 405 });
+    if (isPortal && mcpOAuth) {
+      const handled = await mcpOAuth.httpRoutes(request, url);
+      if (handled) return handled;
+    }
     if (isPortal && url.pathname === MCP_ROUTE) {
       if (!seoApp || !settings || !mcpDb) return new Response(null, { status: 404 });
       if (!["POST", "GET", "DELETE"].includes(request.method)) return new Response(null, { status: 405 });
-      const row = await authenticateMcp(request, settings.issuer, mcpDb);
-      if (!row || !await db.mayOpen(row, OPENSEO_ID)) return mcpUnauthorized();
+      const row = await authenticateMcp(request, settings.issuer, mcpDb) ?? await mcpOAuth?.authenticate(request);
+      if (!row || !await db.mayOpen(row, OPENSEO_ID)) return mcpUnauthorized(mcpOAuth ? issuer : null);
       if (mcpActive >= 8) return new Response(null, { status: 429 });
       mcpActive++;
       try {
         const orgRole = await db.isOpenSeoAdmin(row) ? "admin" : "member";
         const identity = await mintIdentityJwt(key, {
-          audience: seoApp.workerName, issuer, channel: "api", scopes: ["mcp"],
-          actor: { sub: "pat:openseo-hetzner" },
+          audience: seoApp.workerName, issuer, channel: "api", scopes: row.scope === "mcp:read" ? ["mcp", "mcp:read"] : ["mcp"],
+          actor: { sub: row.client_id ? "oauth:" + row.client_id : "pat:openseo-hetzner" },
           subject: { sub: row.subject, email: row.email, orgId: PORTAL_ORG, orgRole },
         });
         // Do not forward the client credential, browser cookies, or any of
@@ -201,13 +209,20 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       if (!await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
       return google.browser(request, row, readCookie(request));
     }
+    if (isPortal && url.pathname === MCP_AUTHORIZE && mcpOAuth) {
+      const row = await session();
+      if (!row) return request.method === "GET" ? provider.login(url.origin, url.pathname + url.search) :
+        new Response(null, { status: 401 });
+      if (!await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
+      return mcpOAuth.authorize(request, url, row, readCookie(request));
+    }
     if (isPortal && url.pathname === MCP_SETTINGS) {
       if (!seoApp || !mcpDb) return new Response(null, { status: 404 });
       const row = await session();
       if (!row) return request.method === "GET" ? provider.login(url.origin, MCP_SETTINGS) :
         new Response(null, { status: 401 });
-      if (!await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
-      return mcpSettings(request, row, mcpDb);
+      const canIssue = await db.mayOpen(row, OPENSEO_ID);
+      return mcpSettings(request, row, mcpDb, mcpOAuthDb, canIssue);
     }
     if (url.pathname === "/_ard/logout" && request.method === "POST") {
       const row = await session();
@@ -331,8 +346,10 @@ async function main() {
   pool.on("error", () => console.error("PostgreSQL connection lost"));
   const db = store(pool);
   await migrate(pool, new URL("../db/", import.meta.url));
-  await db.prune();
-  setInterval(() => db.prune().catch(() => console.error("Failed to prune expired sessions")), 300_000).unref();
+  const mcpOAuthDb = oauthStore(pool);
+  const prune = () => Promise.all([db.prune(), mcpOAuthDb.prune()]);
+  await prune();
+  setInterval(() => prune().catch(() => console.error("Failed to prune expired grants or sessions")), 300_000).unref();
   const { OIDC_ISSUER: issuer, OIDC_CLIENT_ID: id } = process.env;
   if (!!issuer !== !!id || (issuer && new URL(issuer).protocol !== "https:")) throw new Error("Invalid OIDC settings");
   const settings = issuer ? { issuer, id, secret: (await readFile("/run/portal/oidc-secret", "utf8")).trim() } : null;
@@ -343,6 +360,7 @@ async function main() {
   });
   const providerValues = providerFile === null ? null : parseProviderSettings(providerFile);
   const server = serverFor(application({ baseHost, apps, settings, key, db, providerValues, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
+    mcpOAuthDb, mcpRedirects: parseMcpRedirects(process.env.OPENSEO_MCP_REDIRECT_URIS),
     transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1" }));
   server.listen(8080, "0.0.0.0");
   process.on("SIGTERM", () => server.close(async () => { await pool.end(); process.exit(0); }));

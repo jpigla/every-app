@@ -1,14 +1,17 @@
 import { chromium, expect, test } from "@playwright/test";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appHost, fixture, host, issuer, listen } from "./fixture.mjs";
+import { appHost, fixture, host, issuer, listen, request } from "./fixture.mjs";
 
 test("Chromium: login, per-origin session, launch and revocation", async () => {
-  const f = await fixture();
+  const callback = "https://client.example.test/oauth/callback";
+  const f = await fixture({ mcpRedirects: [callback] });
+  let callbackCookie;
   const temp = await mkdtemp(join(tmpdir(), "ard-browser-"));
   let browser, tls;
   try {
@@ -18,6 +21,11 @@ test("Chromium: login, per-origin session, launch and revocation", async () => {
       (incoming, res) => {
         if (incoming.headers.host === new URL(issuer).host && incoming.url.startsWith("/authorize?")) {
           res.writeHead(303, { location: f.authorize(issuer + incoming.url) }).end();
+          return;
+        }
+        if (incoming.headers.host === new URL(callback).host) {
+          callbackCookie = incoming.headers.cookie;
+          res.writeHead(200).end("MCP callback received");
           return;
         }
         const upstream = http.request({ host: "127.0.0.1", port: f.port, path: incoming.url,
@@ -46,6 +54,35 @@ test("Chromium: login, per-origin session, launch and revocation", async () => {
     await page.getByRole("button", { name: "Aus Toolbox abmelden" }).click();
     await expect(page).toHaveURL("https://" + host + "/_ard/signed-out");
     await expect(page.locator("body")).toContainText("abgemeldet");
+
+    await f.pool.query("INSERT INTO app_grants VALUES ('openseo',$1,'test-subject')", [issuer]);
+    const origin = "https://" + host;
+    const client = await request(f.port, host, "/_ard/openseo-mcp/register", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [callback], token_endpoint_auth_method: "none" }),
+    });
+    expect(client.status).toBe(201);
+    const { client_id } = await client.json();
+    const authorization = origin + "/mcp/authorize?" + new URLSearchParams({
+      client_id, redirect_uri: callback, response_type: "code", state: "browser-test",
+      resource: origin + "/mcp", scope: "mcp:read mcp:write", code_challenge_method: "S256",
+      code_challenge: createHash("sha256").update("v".repeat(43)).digest("base64url"),
+    });
+    await page.goto(authorization);
+    await expect(page.getByRole("heading", { name: "Externe OpenSEO-Verbindung" })).toBeVisible();
+    await page.getByRole("button", { name: "Nur Lesezugriff erlauben" }).click();
+    await expect(page.locator("body")).toContainText("MCP callback received");
+    const result = new URL(page.url());
+    expect(result.origin + result.pathname).toBe(callback);
+    expect(result.searchParams.get("state")).toBe("browser-test");
+    expect(callbackCookie).toBeUndefined();
+    const token = await request(f.port, host, "/_ard/openseo-mcp/token", {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id, redirect_uri: callback,
+        code: result.searchParams.get("code"), code_verifier: "v".repeat(43) }).toString(),
+    });
+    expect(token.status).toBe(200);
+    expect((await token.json()).scope).toBe("mcp:read");
   } finally {
     await browser?.close();
     if (tls) await new Promise((resolve) => tls.close(resolve));

@@ -8,6 +8,8 @@ import pg from "pg";
 import { application, parseApps, serverFor } from "../dist/gateway.mjs";
 import { probeHandler } from "../dist/probe.mjs";
 import { createOidc } from "../src/oidc.mjs";
+import { oauthStore, parseMcpRedirects } from "../src/mcp-oauth.mjs";
+import { mcpStore } from "../src/openseo-mcp.mjs";
 import { migrate, store } from "../src/store.mjs";
 
 export const host = "portal.example.test";
@@ -24,7 +26,7 @@ export async function listen(server) {
   return server.address().port;
 }
 
-export async function fixture() {
+export async function fixture({ mcpRedirects } = {}) {
   if (!database) throw new Error("Provide ARD_TEST_DATABASE_URL pointing to a disposable PostgreSQL cluster");
   const admin = new pg.Pool({ connectionString: database });
   const name = "ard_test_" + randomUUID().replaceAll("-", "");
@@ -33,7 +35,7 @@ export async function fixture() {
   uri.pathname = "/" + name;
   const pool = new pg.Pool({ connectionString: uri.href });
   const codes = new Map(), received = [];
-  let claimOverrides = {}, failSignature = false;
+  let claimOverrides = {}, failSignature = false, redirects = mcpRedirects;
   const identity = makeKey();
   const key = identity.privateKey.export({ type: "pkcs8", format: "pem" });
   const publicKey = identity.publicKey;
@@ -85,19 +87,30 @@ export async function fixture() {
     received.push({ path: req.url, headers: req.headers });
     res.setHeader("Set-Cookie", "__Host-ard_session=app; Path=/; Secure");
     res.setHeader("Clear-Site-Data", '"cookies"');
+    if (mcpRedirects && req.url === "/mcp") return res.end("OpenSEO fixture");
     return probe(req, res);
   });
   const apps = parseApps(host, '[{"id":"probe","name":"Probe","target":"http://10.89.20.2:8080"}]');
   const backendPort = await listen(backend);
   apps.get(appHost).upstream = new URL(`http://127.0.0.1:${backendPort}`);
+  if (mcpRedirects) {
+    const seoApp = parseApps(host, '[{"id":"openseo","name":"OpenSEO","target":"http://10.89.20.2:8080"}]')
+      .get("openseo." + host);
+    seoApp.upstream = apps.get(appHost).upstream;
+    apps.set(seoApp.hostname, seoApp);
+  }
   const makeServer = () => serverFor(application({
-    baseHost: host, apps, settings, key, db, provider: createOidc(settings, db, async () => config),
+    baseHost: host, apps, settings, key, db,
+    ...(mcpRedirects ? { mcpDb: mcpStore(pool), mcpOAuthDb: oauthStore(pool),
+      mcpRedirects: parseMcpRedirects(JSON.stringify(redirects)) } : {}),
+    provider: createOidc(settings, db, async () => config),
   }));
   let server = makeServer();
   const port = await listen(server);
   return {
     port, backendPort, db, pool, received, publicKey, authorize,
-    async restartGateway() {
+    async restartGateway({ newRedirects = redirects } = {}) {
+      redirects = newRedirects;
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       server = makeServer();
@@ -112,9 +125,14 @@ export async function fixture() {
     async close() {
       server.closeAllConnections();
       await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => backend.close(resolve))]);
-      await pool.end();
-      await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
-      await admin.end();
+      try {
+        await pool.end();
+        // pg-pool can finish before the server observes the final socket close.
+        // Plain DROP waits for backend exit without terminating the pg client.
+        await admin.query(`DROP DATABASE ${name}`);
+      } finally {
+        await admin.end();
+      }
     },
   };
 }
@@ -129,7 +147,7 @@ export function request(port, hostname, path = "/", options = {}) {
         { status: res.statusCode, headers }));
     });
     req.on("error", reject);
-    req.end();
+    req.end(options.body);
   });
 }
 

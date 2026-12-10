@@ -119,8 +119,22 @@ speichern, insbesondere Pfad/Query-Logging dieser Routen am TLS-Proxy prüfen.
 Der Link **OpenSEO MCP** erstellt ein persönliches, 30 Tage gültiges Token
 für den Bearer-fähigen Client am Portalpfad `/mcp`. Neue Ausgabe oder
 Widerruf invalidiert das alte Token. Ein nicht mehr zugelassenes Konto
-kann sein Token auch vor Fristablauf nicht verwenden. Keine OAuth/DCR-
-Registrierung und kein plattformweiter ToolBus in diesem Port.
+kann sein Token auch vor Fristablauf nicht verwenden. Toolnamen sind wie im
+nativen Gateway mit `openseo_` präfixiert. Der plattformweite Multi-App-ToolBus
+und die `everyapp_*`-Werkzeuge sind nicht Teil dieses Ports.
+
+OAuth-Discovery, DCR, Browser-Consent und PKCE S256 sind optional am selben
+Portal verfügbar. In `config/gateway.env` die exakten Client-Rücksprünge als
+JSON-Array setzen, etwa `OPENSEO_MCP_REDIRECT_URIS=["https://client.example.org/oauth/callback"]`.
+Ohne Liste bleibt nur manueller Bearer-Zugang aktiv. Ausschließlich
+vertrauenswürdige HTTPS-Callbacks oder feste lokale HTTP-Loopback-Adressen
+zulassen. Keine Wildcards, Querys, dynamischen Ports oder
+Rücksprünge auf das Portal selbst. Nur serverseitige oder Desktop-Clients
+ohne Browser-CORS auf den Maschinenendpunkten sind vorgesehen. OAuth-Tokens
+sind eine Stunde gültig und werden ohne Refresh mit erneutem Consent
+ausgestellt. Der Benutzer kann alle seine OAuth-Verbindungen im Portal
+widerrufen. Kein öffentliches Programm darf den ungefilterten Querystring
+der Autorisierungsroute oder Token- und Registrierungs-Requests protokollieren.
 
 `OPENSEO_ENABLE_TRANSFER=1` in der Gateway-Env gibt den exakten POST-Pfad
 für die Übernahme eines passenden Standalone-Datenstands frei. Vorher
@@ -160,3 +174,10 @@ Für die Probe auf einem isolierten Wiederherstellungssystem mit angelegter Port
 - Vor öffentlicher Freigabe den echten Anmeldungsvorgang über HTTPS, ein Konto ohne Freigabe, aktiven Rechteentzug und einen direkten Backend-Aufruf prüfen. Danach den ersten GHCR-Rollout und einen Restore vom externen Backupziel testen. OpenSEO gehört nicht in diese Abnahme.
 
 Primärquellen zur Implementierung und zum Betrieb: [EveryApp-Sicherheitsgrenzen](../../docs/security.md), [authentik OAuth2/OIDC](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/), [Traefik HTTP-Dienste](https://doc.traefik.io/traefik/reference/routing-configuration/http/load-balancing/service/).
+
+Der PostgreSQL-basierte Verify-Test legt pro Fixture eine separate Datenbank
+an. Mit dem früheren `DROP DATABASE … WITH (FORCE)` trat beim isolierten
+Google-Workspace-Test derselbe PostgreSQL-Abbruch wie in CI auf (Lauf 21).
+Der Fixture-Abbau wartet jetzt auf den Pool und nutzt reguläres
+`DROP DATABASE` ohne Sitzungsabbruch. Offengebliebene Sessions werden als
+Fehler sichtbar, statt vom Test zwangsweise beendet zu werden.
