@@ -30,20 +30,36 @@ CREATE INDEX workspace_provider_inflight_app ON workspace_provider_inflight (iss
 ALTER TABLE workspace_provider_usage ADD COLUMN reconciled_unknown bigint NOT NULL DEFAULT 0;
 CREATE INDEX workspace_provider_cap_audit ON workspace_admin_audit (issuer,app_id,target) WHERE event_type='cap.reached';
 
+CREATE TABLE workspace_provider_reconciliations (
+  issuer text NOT NULL,
+  id uuid NOT NULL,
+  app_id text NOT NULL,
+  month text NOT NULL,
+  extra_micros bigint NOT NULL,
+  PRIMARY KEY (issuer,id)
+);
+
 -- Adds only verified provider costs that aren't already in the ledger.
-CREATE FUNCTION reconcile_workspace_provider_usage(realm text, app text, utc_month text, extra_micros bigint)
+CREATE FUNCTION reconcile_workspace_provider_usage(realm text, app text, utc_month text, verified_extra bigint, reconciliation_id uuid)
 RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+  recorded workspace_provider_reconciliations%ROWTYPE;
 BEGIN
   IF app <> 'openseo' OR utc_month !~ '^\d{4}-(0[1-9]|1[0-2])$'
-      OR extra_micros IS NULL OR extra_micros NOT BETWEEN 0 AND 1000000000000 THEN RETURN false; END IF;
+      OR reconciliation_id IS NULL OR verified_extra IS NULL OR verified_extra NOT BETWEEN 0 AND 1000000000000 THEN RETURN false; END IF;
   PERFORM pg_advisory_xact_lock(704289330543);
+  SELECT * INTO recorded FROM workspace_provider_reconciliations WHERE issuer=realm AND id=reconciliation_id;
+  IF FOUND THEN
+    RETURN recorded.app_id=app AND recorded.month=utc_month AND recorded.extra_micros=verified_extra;
+  END IF;
   IF EXISTS (SELECT 1 FROM workspace_provider_inflight
       WHERE issuer=realm AND app_id=app AND month=utc_month AND expires_at>now()) THEN RETURN false; END IF;
+  INSERT INTO workspace_provider_reconciliations VALUES (realm,reconciliation_id,app,utc_month,verified_extra);
   UPDATE workspace_provider_usage SET reconciled_unknown=unknown
     WHERE issuer=realm AND app_id=app AND month=utc_month;
   DELETE FROM workspace_provider_inflight WHERE issuer=realm AND app_id=app AND month=utc_month;
   INSERT INTO workspace_provider_usage (issuer,app_id,month,provider,subject,calls,unknown,cost_micros)
-  VALUES (realm,app,utc_month,'operator-reconciliation','',0,0,extra_micros)
+  VALUES (realm,app,utc_month,'operator-reconciliation','',0,0,verified_extra)
   ON CONFLICT (issuer,app_id,month,provider,subject) DO UPDATE
     SET cost_micros=workspace_provider_usage.cost_micros+excluded.cost_micros;
   INSERT INTO workspace_admin_audit (issuer,actor,event_type,target,app_id)

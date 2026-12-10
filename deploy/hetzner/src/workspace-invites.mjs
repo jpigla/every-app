@@ -23,7 +23,7 @@ export function inviteStore(pool) {
   return {
     async list(issuer) {
       return (await pool.query(`SELECT id,email,role,expires_at AS "expiresAt" FROM workspace_invites
-        WHERE issuer=$1 ORDER BY expires_at,id LIMIT 100`, [issuer])).rows;
+        WHERE issuer=$1 ORDER BY (expires_at>now()) DESC,expires_at,id LIMIT 100`, [issuer])).rows;
     },
     async release({ issuer, subject }, id) {
       // Called only by the authenticated browser. Rotation invalidates any

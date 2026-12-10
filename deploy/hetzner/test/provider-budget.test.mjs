@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fixture, hasDatabase, issuer } from "./fixture.mjs";
@@ -65,10 +66,14 @@ test("unknown costs or a lost settlement pause capped traffic until operator rec
     const admit = () => f.db.usage.admit(issuer, "openseo", "openrouter");
     await (await admit()).finish(null);
     const month = (await f.db.usage.report({ issuer }, undefined, ["openseo"])).month;
-    const reconcile = (extra) => f.pool.query("SELECT reconcile_workspace_provider_usage($1,'openseo',$2,$3) AS ok",
-      [issuer, month, extra]).then(({ rows }) => rows[0].ok);
+    const reconcile = (extra, receipt = randomUUID()) => f.pool.query("SELECT reconcile_workspace_provider_usage($1,'openseo',$2,$3,$4) AS ok",
+      [issuer, month, extra, receipt]).then(({ rows }) => rows[0].ok);
     assert.equal((await admit()).denied, "app_usage_reconciliation_required");
-    assert.equal(await reconcile(100), true);
+    const receipt = randomUUID();
+    assert.equal(await reconcile(100, receipt), true);
+    assert.equal(await reconcile(100, receipt), true);
+    assert.equal(await reconcile(200, receipt), false);
+    assert.equal((await f.db.usage.report({ issuer }, month, ["openseo"])).apps[0].costMicros, 100);
     await admit(); // Simulate process loss before the receipt can settle.
     assert.equal(await reconcile(0), false);
     await f.pool.query("UPDATE workspace_provider_inflight SET expires_at=now()-interval '1 second' WHERE issuer=$1", [issuer]);

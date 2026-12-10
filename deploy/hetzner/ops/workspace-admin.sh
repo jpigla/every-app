@@ -7,7 +7,7 @@ usage() {
   cat >&2 <<'HELP'
 workspace-admin.sh status
 workspace-admin.sh owner-bootstrap <issuer> <subject>
-workspace-admin.sh usage-reconcile <issuer> openseo <YYYY-MM> <verified-extra-USD-micros>
+workspace-admin.sh usage-reconcile <issuer> openseo <YYYY-MM> <verified-extra-USD-micros> <receipt-uuid>
 workspace-admin.sh member-add|member-enable|member-disable <issuer> <subject>
 workspace-admin.sh app-grant|app-revoke <issuer> <subject> <app-id>
 workspace-admin.sh group-add|group-remove <issuer> <subject> <group>
@@ -42,12 +42,13 @@ SQL
 '
     ;;
   usage-reconcile)
-    [[ $# == 5 ]] && member "$2" "$3" && [[ "$3" == openseo && "$4" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ && "$5" =~ ^[0-9]{1,13}$ ]] || usage
-    result=$(sql -qAt -v issuer="$2" -v app="$3" -v month="$4" -v micros="$5" <<'SQL'
-SELECT reconcile_workspace_provider_usage(:'issuer', :'app', :'month', :'micros');
+    [[ $# == 6 ]] && member "$2" "$3" && [[ "$3" == openseo && "$4" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ &&
+      "$5" =~ ^[0-9]{1,13}$ && "$6" =~ ^[0-9a-fA-F-]{36}$ ]] || usage
+    result=$(sql -qAt -v issuer="$2" -v app="$3" -v month="$4" -v micros="$5" -v receipt="$6" <<'SQL'
+SELECT reconcile_workspace_provider_usage(:'issuer', :'app', :'month', :'micros', :'receipt');
 SQL
 )
-    [[ "$result" == t ]] || { echo "Invalid adjustment or provider call still in progress" >&2; exit 1; }
+    [[ "$result" == t ]] || { echo "Invalid adjustment, conflicting receipt or provider call still in progress" >&2; exit 1; }
     printf '%s\n' 'Provider usage reconciled'
     ;;
   member-add|member-enable|member-disable)

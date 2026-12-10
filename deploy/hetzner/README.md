@@ -198,11 +198,14 @@ DataForSEO, OpenRouter und treg. Bei aktivem Cap hat die App höchstens einen
 neuen bepreisten Aufruf gleichzeitig. Der letzte begonnene Aufruf kann
 die Grenze überschreiten. Fehlt ein Kostenbeleg, setzt der Gateway bei aktivem Cap weitere Aufrufe
 aus. Abgelaufene Reservierungen lösen dieselbe Sperre aus.
-`ops/workspace-admin.sh usage-reconcile <issuer> openseo <YYYY-MM> <verified-extra-USD-micros>`
+`ops/workspace-admin.sh usage-reconcile <issuer> openseo <YYYY-MM> <verified-extra-USD-micros> <receipt-uuid>`
 bucht nur den anhand der Anbieterabrechnung bestätigten, noch nicht
 erfassten Differenzbetrag, auch 0 wenn nichts fehlt. Vor dem Aufruf
 `everyapp_workspace_usage` mit der Abrechnung abgleichen. Der Befehl
-löscht keine erfassten Kosten und erzeugt einen Audit-Eintrag.
+löscht keine erfassten Kosten und erzeugt einen Audit-Eintrag. Pro Abgleich
+eine mit `uuidgen` erzeugte Beleg-ID aufbewahren. Bei einer Wiederholung
+dieselbe ID und denselben Betrag verwenden, sonst gilt der Aufruf als
+weitere Korrekturbuchung.
 Für feste Obergrenzen zusätzlich Providerlimits setzen.
 Wiederherstellung behält Cap und Verbrauch, löscht Einladungen und markiert
 offene Reservierungen zur Abklärung. Kosten und Rechte seit dem Backup
