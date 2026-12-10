@@ -6,10 +6,10 @@ import { WebSocketServer } from "ws";
 import { SignJWT, exportJWK, jwtVerify } from "jose";
 import * as oidc from "openid-client";
 import pg from "pg";
-import { application, createAi, parseApps, serverFor } from "../dist/gateway.mjs";
+import { application, createAi, parseApps, parseMcpClients, serverFor } from "../dist/gateway.mjs";
 import { probeHandler } from "../dist/probe.mjs";
 import { createOidc } from "../src/oidc.mjs";
-import { oauthStore, parseMcpRedirects } from "../src/mcp-oauth.mjs";
+import { oauthStore, parseMcpRedirects } from "../src/workspace-mcp-oauth.mjs";
 import { mcpStore } from "../src/openseo-mcp.mjs";
 import { migrate, store } from "../src/store.mjs";
 
@@ -27,7 +27,7 @@ export async function listen(server) {
   return server.address().port;
 }
 
-export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicReports } = {}) {
+export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicReports, mcpClients: registrations } = {}) {
   if (!database) throw new Error("Provide ARD_TEST_DATABASE_URL pointing to a disposable PostgreSQL cluster");
   const admin = new pg.Pool({ connectionString: database });
   const name = "ard_test_" + randomUUID().replaceAll("-", "");
@@ -143,7 +143,8 @@ export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicRe
     { id: "other", name: "Other", target: "http://10.89.20.3:8080" },
   ]));
   await pool.query("INSERT INTO group_grants VALUES ('other', 'editors')");
-  const ai = createAi({ baseHost: host, apps, db, settings, key,
+  const mcpClients = registrations && parseMcpClients(JSON.stringify(registrations),apps);
+  const ai = createAi({ baseHost: host, apps, db, settings, key, mcpClients,
     config: { keys: new Map([["openai","fixture-provider-key"]]), defaultModel: { provider:"openai", model:"fixture-model", embeddings:"fixture-embed" } },
     fetcher: async (target, request) => {
       aiCalls.push({ target, request });
@@ -162,7 +163,7 @@ export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicRe
     apps.set(seoApp.hostname, seoApp);
   }
   const makeServer = () => serverFor(application({
-    baseHost: host, apps, settings, key, db, workspaceMcp, fetchTools, publicReports,
+    baseHost: host, apps, settings, key, db, mcpClients, workspaceMcp, fetchTools, publicReports,
     ...(mcpRedirects ? { mcpDb: mcpStore(pool), mcpOAuthDb: oauthStore(pool),
       mcpRedirects: parseMcpRedirects(JSON.stringify(redirects)) } : {}),
     provider: createOidc(settings, db, async () => config),

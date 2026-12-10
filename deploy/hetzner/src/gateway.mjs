@@ -8,8 +8,9 @@ import { createPrivateKey, createPublicKey } from "node:crypto";
 import { createProviderProxy, OPENSEO_ID, parseProviderSettings, PORTAL_ORG, PROVIDER_PREFIX } from "./providers.mjs";
 import { createGoogleWorkspace, GOOGLE_ACCOUNTS, GOOGLE_CONNECT, googleStore } from "./google-workspace.mjs";
 import pg from "pg";
+import { decodeJwt } from "jose";
 import { mintIdentityJwt } from "@every-app/sdk/internal";
-import { createMcpOAuth, MCP_AUTHORIZE, oauthStore, parseMcpRedirects } from "./mcp-oauth.mjs";
+import { createMcpOAuth, MCP_AUTHORIZE, oauthStore, parseMcpRedirects } from "./workspace-mcp-oauth.mjs";
 import { authenticateMcp, MCP_ROUTE, MCP_SETTINGS, mcpSettings, mcpStore, mcpUnauthorized } from "./openseo-mcp.mjs";
 import { handleGatewayRequest } from "../../../packages/perimeter/src/gateway.ts";
 import { clearSession, createOidc, readCookie } from "./oidc.mjs";
@@ -18,7 +19,8 @@ import { createWorkspaceToolBus } from "./toolbus.mjs";
 import { migrate, store } from "./store.mjs";
 import { bearer, escape, tokensPage } from "./pat.mjs";
 import { createAi, loadAiConfig, parseAiPolicy } from "./ai.mjs";
-export { createAi };
+export { createAi, parseMcpClients };
+import { createMcpOAuth as createAppOAuth, mcpBearer, parseMcpClients } from "./mcp-oauth.mjs";
 import { createMcp } from "./mcp.mjs";
 import { attachWebSockets } from "./websocket.mjs";
 
@@ -56,12 +58,13 @@ export function parseApps(baseHost, json) {
   return apps;
 }
 
-function portal(apps) {
+function portal(apps, oauth) {
   const links = apps.map((app) => `<li><a href="https://${app.hostname}/">${escape(app.manifest.name)}</a></li>`).join("");
   return new Response(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>ARD SEO-Toolbox</title><h1>ARD SEO-Toolbox</h1>
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
 <p><a href="/_ard/tokens">Persönliche Zugriffstoken</a></p>
+${oauth ? '<p><a href="/_ard/mcp-connections">MCP-Verbindungen</a></p>' : ""}
 ${apps.some((app) => app.appId === OPENSEO_ID) ? '<p><a href="/_ard/openseo-mcp">OpenSEO MCP</a></p>' : ""}
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
     "content-type": "text/html; charset=utf-8",
@@ -130,10 +133,11 @@ async function fetchApp(request, app) {
   return new Response(response.body, { status: response.status, headers: safe });
 }
 
-export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db),
+export function application({ baseHost, apps, settings, key, db, mcpClients, provider = settings && createOidc(settings, db),
     providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false, publicReports = false, workspaceMcp = false, fetchTools }) {
   const issuer = `https://${baseHost}`;
-  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps });
+  const oauth = settings && mcpClients?.size ? createAppOAuth({ issuer: settings.issuer, base: issuer, db, clients:mcpClients }) : null;
+  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps, oauth });
   function credential(request) {
     const pat = bearer(request);
     if (!settings || (request.headers.has("authorization") && (!pat || request.headers.has("cookie")))) return null;
@@ -188,7 +192,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
   const toolBus = workspaceMcp && settings && createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools });
   const mcpOAuth = (seoApp || toolBus) && settings && provider && createMcpOAuth({
     origin: issuer, memberIssuer: settings.issuer, redirects: mcpRedirects, store: mcpOAuthDb,
-    workspaceEnabled: Boolean(toolBus),
+    workspaceEnabled: Boolean(toolBus), legacyAuthority: Boolean(oauth),
     mayConnect: (member, connection) => member.workspace
       ? toolBus && toolBus.mayConnect(member, connection)
       : seoApp && db.mayOpen(member, OPENSEO_ID, connection),
@@ -209,12 +213,17 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       return providerProxy ? providerProxy(request) : new Response(null, { status: 404 });
     }
     if (!PROXIED_METHODS.has(request.method)) return new Response(null, { status: 405 });
+    const session = () => db.session(readCookie(request), host, settings.issuer);
     if (isPortal && mcpOAuth) {
       const handled = await mcpOAuth.httpRoutes(request, url);
       if (handled) return handled;
     }
+    if (isPortal && provider && oauth) {
+      const handled = await oauth.route(request, session, (returnTo) => provider.login(url.origin, returnTo));
+      if (handled) return handled;
+    }
     if (isPortal && url.pathname === MCP_ROUTE) {
-      if (bearer(request) && mcp) return mcp(request);
+      if ((bearer(request) || mcpBearer(request)) && mcp) return mcp(request);
       if ((!seoApp && !toolBus) || !settings || !mcpDb) {
         return mcp ? mcp(request) : new Response(null, { status: 404 });
       }
@@ -264,7 +273,6 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       return provider.login(url.origin, url.searchParams.get("return_to"));
     }
     if (url.pathname === "/_ard/callback" && request.method === "GET") return provider.callback(request);
-    const session = () => db.session(readCookie(request), host, settings.issuer);
     if (isPortal && (url.pathname === GOOGLE_CONNECT || url.pathname === GOOGLE_CONNECT + "/callback" ||
         url.pathname === GOOGLE_ACCOUNTS)) {
       if (!google) return new Response(null, { status: 404 });
@@ -305,7 +313,8 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
         if (request.method === "GET" && !hasAuth) return provider.login(url.origin, url.pathname);
         return new Response(null, { status: 401 });
       }
-      return tokensPage(request, row, { db, apps });
+      const tokenApps = new Map([...apps].filter(([, entry]) => entry.appId !== OPENSEO_ID));
+      return tokensPage(request, row, { db, apps: tokenApps });
     }
     if (url.pathname === "/_ard" || url.pathname.startsWith("/_ard/")) return new Response(null, { status: 404 });
 
@@ -317,7 +326,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       if (!row) return provider.login(url.origin, "/");
       const visible = await Promise.all([...apps.values()].map(async (entry) =>
         await db.mayOpen(row, entry.appId) ? entry : null));
-      return portal(visible.filter(Boolean));
+      return portal(visible.filter(Boolean),oauth);
     }
     if (app.appId !== OPENSEO_ID) {
       if (request.headers.has("upgrade")) return new Response(null, { status: 400 });
@@ -396,10 +405,13 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     if ((app.appId === OPENSEO_ID || request.headers.has("origin")) &&
         request.headers.get("origin") !== url.origin) return { status: app.appId === OPENSEO_ID ? 400 : 403 };
     request.headers.delete("accept");
-    let headers;
+    let headers, roleAtUpgrade;
     const response = await perimeter(request, app, async (outgoing) => {
       const signed = outgoing.headers.get("x-everyapp-identity");
-      if (signed) headers = { "x-everyapp-identity": signed, "x-forwarded-host": app.hostname, "x-forwarded-proto": "https" };
+      if (signed) {
+        headers = { "x-everyapp-identity": signed, "x-forwarded-host": app.hostname, "x-forwarded-proto": "https" };
+        roleAtUpgrade = decodeJwt(signed).org_role;
+      }
       return new Response(null, { status: 204 });
     });
     if (!headers) return { status: response.status };
@@ -409,7 +421,8 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     target.search = url.search;
     return { target, headers, ...(app.appId === OPENSEO_ID ? { lifetimeMs: 110_000 } : {}), stillAllowed: async () => {
       const row = await credential(request);
-      return (!row?.app_id || row.scope === "*") && await access(row, app);
+      return (!row?.app_id || row.scope === "*") && await access(row, app) &&
+        await appRole(row, app) === roleAtUpgrade;
     } };
   };
   return handle;
@@ -490,12 +503,15 @@ async function main() {
   if (!!issuer !== !!id || (issuer && new URL(issuer).protocol !== "https:")) throw new Error("Invalid OIDC settings");
   const settings = issuer ? { issuer, id, secret: (await readFile("/run/portal/oidc-secret", "utf8")).trim() } : null;
   if (settings && !settings.secret) throw new Error("Missing OIDC client secret");
+  let mcpClients;
+  try { mcpClients = parseMcpClients(await readFile("/run/portal/mcp-oauth-clients.json","utf8"),apps); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
   const providerFile = await readFile("/run/portal/openseo-providers.json", "utf8").catch((error) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
   const providerValues = providerFile === null ? null : parseProviderSettings(providerFile);
-  const server = serverFor(application({ baseHost, apps, settings, key, db, providerValues, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
+  const server = serverFor(application({ baseHost, apps, settings, key, db, mcpClients, providerValues, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
     mcpOAuthDb, mcpRedirects: parseMcpRedirects(process.env.OPENSEO_MCP_REDIRECT_URIS),
     transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1",
     publicReports: process.env.OPENSEO_PUBLIC_REPORTS === "1",
@@ -503,7 +519,7 @@ async function main() {
   // The host publishes only port 8080. The SDK binding uses this private
   // listener over the per-app Podman network.
   const ai = [...apps.values()].some((app) => app.ai)
-    ? serverFor(createAi({ baseHost, apps, db, settings, key, config: await loadAiConfig(new URL("file:///run/portal/")) }), { privateBinding: true })
+    ? serverFor(createAi({ baseHost, apps, db, settings, key, mcpClients, config: await loadAiConfig(new URL("file:///run/portal/")) }), { privateBinding: true })
     : null;
   ai?.listen(8081, "0.0.0.0");
   server.listen(8080, "0.0.0.0");

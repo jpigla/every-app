@@ -137,6 +137,14 @@ eines alten Refresh-Tokens widerruft die betreffende Familie. Alle eigenen
 OAuth-Verbindungen lassen sich am Portal auch bei deaktiviertem Callback
 widerrufen. Kein Access-Log darf Callback-Querys oder Authorization enthalten.
 
+Die appgebundene ARD-42-Registrierung bleibt getrennt. Sind beide Modi
+konfiguriert, veröffentlicht die geschützte Ressource den zusätzlichen
+Workspace-Issuer `https://<portal>/mcp-auth` und den bisherigen Issuer.
+Der bisherige appgebundene Issuer behält seine eigenen Endpunkte und
+bestehenden Client-Zulassungen. OpenSEO-Tokens für direkten MCP-Zugang
+werden weiterhin über **OpenSEO MCP** ausgegeben, nicht über die allgemeine
+App-PAT-Verwaltung.
+
 `EVERYAPP_WORKSPACE_MCP=1` aktiviert zusätzlich das OAuth-Scope
 `mcp:workspace`. In der App-Registry aktiviert `"mcpTools":true` eine weitere,
 bereits registrierte und SDK-fähige App. Optional ordnet `"adminGroup":"probe-admin"`
@@ -183,6 +191,16 @@ Verbindungen nach Rechteentzug prüfen.
 
 Die [Workflow-Datei](../../.github/workflows/hetzner.yml) baut und testet den Port und veröffentlicht ausschließlich nach grüner Prüfung einen `main`-Stand im Fork als GHCR-Image (`main` und Commit-SHA). GitHub Actions für den Fork aktivieren und das Paket mit dem Fork verbinden. Bei der ersten Veröffentlichung die Paketsichtbarkeit gesondert setzen. Ein öffentliches Repository macht das Paket nicht automatisch öffentlich. Entweder anonymen Pull für das öffentliche Paket verifizieren oder einen Classic-PAT mit `read:packages` und Leserecht auf genau das benötigte Paket am Server hinterlegen. Als Dienstkonto `podman login --authfile /srv/apps/ard-toolbox/config/registry-auth.json ghcr.io` ausführen und die Datei auf Modus 0600 beschränken. Die Unit benutzt diese persistente Auth-Datei, wenn sie existiert. Mit denselben Optionen den Pull auf dem Host vorab testen. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry). Geschützten `main` mit benötigten Checks verwenden. Auf dem Host den Pull und den Rollback einmal manuell verifizieren, erst dann `config/enable-auto-deploy` mit nichtleerem Inhalt anlegen und `systemctl --user enable --now ard-toolbox-refresh.timer` ausführen. Für einen manuell ausgelösten Durchlauf vor Aktivierung des Timers `src/deploy/hetzner/ops/refresh-image.sh --once` als Dienstkonto ausführen. Ein Rollout verlangt ein verschlüsseltes Vorab-Backup. Bei fehlerhaftem HTTP-Smokecheck taggt das Script das alte Image zurück, startet es und prüft dessen Health erneut. Der automatische Timer überspringt das zuletzt abgewiesene Image, damit dieselbe Version nicht alle 15 Minuten einen Neustart auslöst. Nur ein bewusstes `--once` versucht denselben Stand erneut. Änderungen an Units, Ops-Skripten oder PG-Image separat aus geprüftem Checkout übernehmen und `daemon-reload` durchführen.
 
+Beim ersten freigegebenen Rollout den unveränderlichen GHCR-Digest des geprüften Builds statt des beweglichen Tags verwenden. `ARD_EXPECTED_REVISION` prüft zusätzlich den OCI-Commit-Label vor Backup, Tag-Wechsel oder Restart.
+
+```bash
+ARD_TOOLBOX_IMAGE=ghcr.io/jpigla/every-app-hetzner@sha256:<manifest-digest> \
+  ARD_EXPECTED_REVISION=<vollstaendiger-commit-sha> \
+  src/deploy/hetzner/ops/refresh-image.sh --once
+```
+
+Wenn die Abnahme nach erfolgreichem Smokecheck scheitert, `src/deploy/hetzner/ops/refresh-image.sh --rollback` verwenden. Der Befehl verlangt ein Vorab-Backup, pausiert automatische Rollouts, startet das lokale Rückfall-Image und prüft Health. Wenn dieses nicht startet, versucht der Befehl den zuvor aktiven Stand wiederherzustellen. Die Pause wird nicht selbständig aufgehoben. Vor Wiederaufnahme einen freigegebenen Stand prüfen und den Aktivierungsmarker bewusst wiederherstellen.
+
 Migrationen sind additiv, transaktional und mit Prüfsummen erfasst. Alte und neue Images müssen während des Rollback-Fensters beide mit der migrierten DB arbeiten können. Destruktive Änderungen benötigen ein separates Verfahren. Die automatische Rückkehr zum alten Image setzt die DB nicht zurück.
 
 ### Backups und Wiederherstellung
@@ -193,7 +211,7 @@ Die Timer `ard-toolbox-backup-check.timer` und `ard-authentik-backup-check.timer
 
 Die Administration hinterlegt kompatible öffentliche age-Empfänger (X25519 unter age 1.1) in beiden `config/age-recipients`-Dateien. In der Hetzner-Installation besitzt das Dienstkonto nur den öffentlichen Empfänger. Die private Identität liegt in einem ausschließlich von root lesbaren Verzeichnis (`0700`, Schlüssel `0600`) außerhalb der App-Pfade. Nach der Einrichtung beide Sicherungsdienste und Prüfungen einmal starten und danach die vier Timer aktivieren. Sicherung und Schlüssel befinden sich derzeit auf demselben Hetzner-Host. Dessen Verlust kann **beides** vernichten. Ein künftiger getrennter Standort braucht Kopien der verschlüsselten Archive und gesicherten Zugang zur privaten Identität.
 
-Für die Probe auf einem isolierten Wiederherstellungssystem mit angelegter Portalrolle `ops/restore-db.sh <portal.dump.age> <age-identity> portal_restore_drill` aufrufen. Das Script erstellt ausschließlich eine neue DB und löscht daraus wiederhergestellte Browser-Sitzungen, alte Login-Transaktionen und persönliche Zugriffstoken. Konfiguration mit `age -d -i <age-identity> config.tar.age | tar -xf - -C <geschütztes Testverzeichnis>` wiederherstellen, Dateirechte prüfen und Version, ACLs und Anmeldung in einer isolierten Installation validieren. Erst nach fachlicher Freigabe und gesichertem Vorzustand die geprüfte DB kontrolliert auf die Produktivrolle umschalten. Den produktiven Schlüssel nicht an das Dienstkonto geben. Für einen isolierten Probelauf kann root den entschlüsselten Datenstrom direkt an `pg_restore` oder `tar` übergeben, ohne eine unverschlüsselte Zwischenkopie anzulegen. Alte Backups können bereits entzogene Rechte enthalten. Bei einem Produktiv-Restore seit dem Backup vorgenommene Sperren und Freigabeänderungen vor Wiederöffnung nachziehen.
+Für die Probe auf einem isolierten Wiederherstellungssystem mit angelegter Portalrolle `ops/restore-db.sh <portal.dump.age> <age-identity> portal_restore_drill` aufrufen. Das Script erstellt ausschließlich eine neue DB und löscht daraus wiederhergestellte Browser-Sitzungen, alte Login-Transaktionen, persönliche Zugriffstoken und MCP-OAuth-Codes und -Tokens. Konfiguration mit `age -d -i <age-identity> config.tar.age | tar -xf - -C <geschütztes Testverzeichnis>` wiederherstellen, Dateirechte prüfen und Version, ACLs und Anmeldung in einer isolierten Installation validieren. Erst nach fachlicher Freigabe und gesichertem Vorzustand die geprüfte DB kontrolliert auf die Produktivrolle umschalten. Den produktiven Schlüssel nicht an das Dienstkonto geben. Für einen isolierten Probelauf kann root den entschlüsselten Datenstrom direkt an `pg_restore` oder `tar` übergeben, ohne eine unverschlüsselte Zwischenkopie anzulegen. Alte Backups können bereits entzogene Rechte enthalten. Bei einem Produktiv-Restore seit dem Backup vorgenommene Sperren und Freigabeänderungen vor Wiederöffnung nachziehen.
 
 ## Prüfen
 

@@ -105,7 +105,7 @@ test("WebSocket auth precedes forwarding and open sockets end when the app grant
   assert.ok(f.wsHeaders[0]["x-everyapp-identity"]);
   const closed = once(ws, "close");
   await f.revoke();
-  await closed;
+  assert.equal((await closed)[0],1008);
   assert.equal(await rejection(socket(f, appHost, { cookie, origin:origin(appHost) })), 403);
   await f.grant();
   const portalCookie = await login(f);
@@ -115,7 +115,7 @@ test("WebSocket auth precedes forwarding and open sockets end when the app grant
   const ending = once(client, "close");
   const entry = await f.pool.query("SELECT id FROM personal_tokens");
   assert.equal((await form(f, portalCookie, { revoke:entry.rows[0].id })).status, 303);
-  await ending;
+  assert.equal((await ending)[0],1008);
   assert.equal(await rejection(socket(f, appHost, auth(pat))), 401);
 
 });

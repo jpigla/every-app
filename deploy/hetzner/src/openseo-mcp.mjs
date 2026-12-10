@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { MCP_RESOURCE_METADATA } from "./mcp-oauth.mjs";
+import { MCP_RESOURCE_METADATA } from "./workspace-mcp-oauth.mjs";
 import { hash } from "./store.mjs";
 
 export const MCP_SETTINGS = "/_ard/openseo-mcp";

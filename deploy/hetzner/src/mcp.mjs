@@ -1,6 +1,7 @@
 import { createToolBusHttp, fetchAppCatalog, gatewaySurfaceView } from "../../../packages/toolbus/src/index.ts";
 import { IDENTITY_HEADER, SYSTEM_HEADER, TOOLS_CALL_PATH, TOOLS_LIST_PATH } from "../../../packages/sdk/src/internal/index.ts";
 import { bearer } from "./pat.mjs";
+import { mcpBearer } from "./mcp-oauth.mjs";
 
 // The registered address, not the SDK message or external request, selects
 // the only backend allowed to receive a signed ToolBus request.
@@ -14,7 +15,7 @@ async function invoke(app, request) {
     headers: { "content-type": "application/json", [authHeader]: request.headers.get(authHeader) }, body: request.body });
 }
 
-export function createMcp({ db, settings, signing, apps }) {
+export function createMcp({ db, settings, signing, apps, oauth }) {
   const cache = new Map(), byId = new Map([...apps.values()].map((app) => [app.appId, app]));
   const serve = createToolBusHttp({
     signing,
@@ -40,13 +41,14 @@ export function createMcp({ db, settings, signing, apps }) {
     const url = new URL(request.url);
     if (request.headers.has("origin") && request.headers.get("origin") !== url.origin) return new Response(null, { status: 403 });
     if (request.headers.has("cookie")) return new Response(null, { status: 401 });
-    const row = await db.pat(bearer(request), settings.issuer);
-    if (!row) return new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } });
+    const pat = bearer(request);
+    const row = pat ? await db.pat(pat, settings.issuer) : await oauth?.credential(mcpBearer(request));
+    if (!row) return new Response(null, { status: 401, headers: { "www-authenticate": oauth?.challenge ?? "Bearer" } });
     if (!await db.mayOpen(row, row.app_id) || !byId.has(row.app_id)) return new Response(null, { status: 403 });
     const record = await catalog(byId.get(row.app_id));
     const principal = {
       userId: row.subject, email: row.email, organizationId: "ard", orgRole: "member",
-      credential: { kind: "pat", id: row.id }, access: row.scope === "*" ? "write" : "read", appScope: "selected",
+      credential: { kind: pat ? "pat" : "oauth", id: row.id }, access: ["*", "mcp:read mcp:write"].includes(row.scope) ? "write" : "read", appScope: "selected",
     };
     return serve(request, gatewaySurfaceView(principal, record ? [record] : []));
   };
