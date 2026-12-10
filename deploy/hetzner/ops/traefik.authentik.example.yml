@@ -1,0 +1,18 @@
+# Do not install in the watched directory until DNS, the trusted proxy
+# boundary and authentik access policies are ready. Replace the TEST-NET IP.
+http:
+  routers:
+    ard-toolbox-authentik:
+      entryPoints: [websecure]
+      rule: 'Host(`auth.ard.jpigla.de`)'
+      service: ard-authentik-relay
+      observability:
+        accessLogs: false
+      tls:
+        certResolver: le
+  services:
+    ard-authentik-relay:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://192.0.2.10:18445"

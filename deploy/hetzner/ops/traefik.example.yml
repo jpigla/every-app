@@ -1,16 +1,18 @@
-# Admin template for the EXISTING Traefik file provider. Replace bridge
-# address and resolver with the actual admin-controlled relay and resolver.
+# Use the existing file provider. Replace the TEST-NET address with the
+# Docker bridge gateway and use its configured ACME resolver.
 http:
   routers:
-    ard-toolbox:
-      entryPoints:
-        - websecure
-      rule: "Host(`ard.jpigla.de`)"
-      service: ard-toolbox-loopback
+    ard-toolbox-portal:
+      entryPoints: [websecure]
+      rule: 'Host(`ard.jpigla.de`) && !Path(`/etc`) && !PathPrefix(`/etc/`)'
+      priority: 1
+      service: ard-toolbox-relay
+      observability:
+        accessLogs: false
       tls:
-        certResolver: existing-resolver
+        certResolver: le
   services:
-    ard-toolbox-loopback:
+    ard-toolbox-relay:
       loadBalancer:
         passHostHeader: true
         servers:
