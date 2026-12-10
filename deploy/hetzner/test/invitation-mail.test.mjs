@@ -57,6 +57,9 @@ test("workspace mail sends after persistence, refuses unauthorized callers and k
     assert(!JSON.stringify(delivered).includes(sent[0].code));
     assert((await run("new@example.test")).isError);
     assert.equal(sent.length, 1);
+    await tools.run("workspace_uninvite", { invitation: delivered.structuredContent.invitation.id }, { userId: actor.subject });
+    assert.equal(await f.db.invites.claim({ issuer, subject: "revoked-target", email: "new@example.test" },
+      createHash("sha256").update(sent[0].code).digest("hex"), "revoked-session", host), false);
     accept = false;
     const failed = await run("other@example.test");
     assert.equal(failed.structuredContent.mailed, false);
