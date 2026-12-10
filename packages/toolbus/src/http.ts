@@ -218,6 +218,9 @@ export function createToolBusHttp(deps: ToolBusDeps): ToolBusHttpHandler {
       body = undefined;
     }
 
+    const mcpApp = deps.mcpApp?.(request, body, view);
+    if (mcpApp) view = { ...view, mcpApp };
+
     const authInfo: AuthInfo = {
       token: "toolbus",
       clientId: view.principal.credential.id,

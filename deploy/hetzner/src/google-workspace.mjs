@@ -105,7 +105,7 @@ export function googleStore(pool) {
         const row = (await connection.query("SELECT sealed FROM openseo_google_grants WHERE issuer=$1 AND subject=$2", args)).rows[0];
         const { sealed, value } = await update(row?.sealed);
         if (typeof sealed === "string") {
-          await connection.query(`INSERT INTO openseo_google_grants VALUES ($1,$2,$3)
+          await connection.query(`INSERT INTO openseo_google_grants (issuer,subject,sealed) VALUES ($1,$2,$3)
             ON CONFLICT (issuer, subject) DO UPDATE SET sealed=excluded.sealed`, [...args, sealed]);
         } else if (sealed === null) {
           await connection.query("DELETE FROM openseo_google_grants WHERE issuer=$1 AND subject=$2", args);

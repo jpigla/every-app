@@ -1,9 +1,10 @@
+import { openSeoMcpApp } from "./toolbus-widgets.mjs";
 import { workspaceTools } from "./toolbus-workspace.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { IDENTITY_HEADER, SYSTEM_HEADER, TOOLS_CALL_PATH, TOOLS_LIST_PATH } from "@every-app/sdk/internal";
 import { createToolBusHttp, fetchAppCatalog, gatewaySurfaceView } from "@every-app/toolbus";
 
-export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools = fetch }) {
+export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, forwardOpenSeoMcp, providerValues, google, settings, fetchTools = fetch }) {
   const available = [...apps.values()].filter((app) => app.appId === "openseo" || app.tools || app.mcpTools);
   if (available.length > 16) throw new Error("Too many ToolBus apps");
   const registry = new Map(available.map((app) => [app.appId, app]));
@@ -49,19 +50,33 @@ export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTo
     const decisions = await Promise.all(available.map((app) => db.mayOpen(member, app.appId, connection)));
     return available.filter((_, index) => decisions[index]);
   };
-  const workspace = workspaceTools(db, apps, () => caller.getStore());
+  const workspace = workspaceTools(db, apps, () => caller.getStore()?.member, { issuer, providerValues, google, settings });
+  function audit({ appId, tool, callId, decision, reason, outcome, risk }) {
+    console.info(JSON.stringify({ evt: "toolbus.call", appId, callId, decision, reason, outcome }));
+    const context = caller.getStore();
+    if (context) context.events.push({ appId, tool: risk && reason !== "unknown_tool" ? tool : null, decision, outcome, risk });
+  }
   const handler = createToolBusHttp({
     signing, workspace,
+    mcpApp(request, body, view) {
+      const member = caller.getStore()?.member;
+      const configured = registry.get("openseo");
+      const entry = view.apps.find(({ appId }) => appId === "openseo");
+      if (member && entry && configured && forwardOpenSeoMcp) {
+        return openSeoMcpApp(request, body, view, async (incoming) =>
+          await appRole(member, configured) === entry.appRole
+            ? forwardOpenSeoMcp(incoming, member)
+            : new Response(null, { status: 403 }), audit);
+      }
+    },
     invokeApp: async (app, incoming) => {
-      const member = caller.getStore();
+      const member = caller.getStore()?.member;
       const configured = registry.get(app.appId);
       if (!member || !configured || !await db.mayOpen(member, app.appId) ||
           await appRole(member, configured) !== app.appRole) return new Response(null, { status: 403 });
       return invoke(configured, incoming);
     },
-    audit: ({ appId, callId, decision, reason, outcome }) => {
-      console.info(JSON.stringify({ evt: "toolbus.call", appId, callId, decision, reason, outcome }));
-    },
+    audit,
   });
   return {
     mayConnect: async (member, connection) => (await allowedApps(member, connection)).length > 0,
@@ -82,10 +97,16 @@ export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTo
         credential: { kind: "oauth", id: member.client_id },
         access: member.scope === "mcp:read" ? "read" : "write",
       };
-      return caller.run(member, () =>
+      const context = { member, events: [] };
+      const response = await caller.run(context, () =>
         handler(request, gatewaySurfaceView(principal, results.filter(Boolean), {
           unavailable, workspace: true, workspaceSupports: workspace.supports,
         })));
+      for (const event of context.events) {
+        try { await db.admin.activity(member, event); }
+        catch { console.warn(JSON.stringify({ evt: "toolbus.audit_write_failed" })); }
+      }
+      return response;
     },
   };
 }

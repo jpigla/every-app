@@ -5,6 +5,16 @@
  */
 import type { ToolCallResultV1, ToolRisk } from "@every-app/sdk/internal";
 
+import type { CallToolResult, ReadResourceResult, Resource, Tool } from "@modelcontextprotocol/server";
+
+export interface ToolBusMcpApp {
+  tools(allowedNames: ReadonlySet<string>): Promise<Tool[]>;
+  handles(name: string, allowedNames: ReadonlySet<string>): boolean;
+  call(name: string, args: JsonObject): Promise<CallToolResult>;
+  resource: Resource;
+  read(): Promise<ReadResourceResult>;
+}
+
 export type JsonObject = Record<string, unknown>;
 
 /**
@@ -163,6 +173,7 @@ export interface ToolBusView {
    * entries or `FULL_LISTING_MAX_BYTES`. The app surface is always full.
    */
   listing?: "full" | "compact";
+  mcpApp?: ToolBusMcpApp;
 }
 
 /**
@@ -266,6 +277,7 @@ export interface ToolBusDeps {
    * Unknown tool.
    */
   workspace?: WorkspaceHost;
+  mcpApp?(request: Request, body: unknown, view: ToolBusView): ToolBusMcpApp | undefined;
   /** The app reported another catalog, or doesn't know a catalog tool. */
   onCatalogDrift?(app: ToolBusApp): void;
   audit?(event: ToolCallAuditEvent): void;

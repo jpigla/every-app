@@ -27,7 +27,7 @@ export async function listen(server) {
   return server.address().port;
 }
 
-export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicReports, mcpClients: registrations } = {}) {
+export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicReports, widgetRpc, providerValues, googleDb, mcpClients: registrations } = {}) {
   if (!database) throw new Error("Provide ARD_TEST_DATABASE_URL pointing to a disposable PostgreSQL cluster");
   const admin = new pg.Pool({ connectionString: database });
   const name = "ard_test_" + randomUUID().replaceAll("-", "");
@@ -123,7 +123,20 @@ export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicRe
       }).end("<p>Anonymous widget fixture</p>");
       return;
     }
-    if (mcpRedirects && req.url === "/mcp") return res.end("OpenSEO fixture");
+    if (mcpRedirects && req.url === "/mcp") {
+      if (!widgetRpc) return res.end("OpenSEO fixture");
+      try {
+        const { payload } = await verify(req.headers["x-everyapp-identity"], "every-ard-openseo");
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const rpc = JSON.parse(Buffer.concat(chunks).toString());
+        const result = await widgetRpc(rpc, payload, req.headers);
+        return res.writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+      } catch {
+        return res.writeHead(403).end();
+      }
+    }
     return probe(req, res);
   });
   function assertEqualProtocol(version) {
@@ -163,7 +176,7 @@ export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicRe
     apps.set(seoApp.hostname, seoApp);
   }
   const makeServer = () => serverFor(application({
-    baseHost: host, apps, settings, key, db, mcpClients, workspaceMcp, fetchTools, publicReports,
+    baseHost: host, apps, settings, key, db, mcpClients, workspaceMcp, fetchTools, publicReports, providerValues, googleDb,
     ...(mcpRedirects ? { mcpDb: mcpStore(pool), mcpOAuthDb: oauthStore(pool),
       mcpRedirects: parseMcpRedirects(JSON.stringify(redirects)) } : {}),
     provider: createOidc(settings, db, async () => config),

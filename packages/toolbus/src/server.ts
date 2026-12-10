@@ -4,8 +4,8 @@
  * header rules, error codes); this file only lists and calls tools from the
  * catalog snapshot in the request's view.
  *
- * Tools are the only capability: no resources, prompts or logging, and the
- * tool list never changes mid-request. Whether it may change between
+ * A configured MCP App can also supply its own resource and UI tools.
+ * The tool list never changes mid-request. Whether it may change between
  * requests (`listChanged`) is the HTTP layer's call, per era: see http.ts.
  */
 import {
@@ -172,7 +172,10 @@ export function createToolBusServer(
       version: TOOLBUS_VERSION,
     },
     {
-      capabilities: { tools: { listChanged: options.listChanged ?? false } },
+      capabilities: {
+        tools: { listChanged: options.listChanged ?? false },
+        ...(view.mcpApp ? { resources: {} } : {}),
+      },
       ...(view.instructions ? { instructions: view.instructions } : {}),
       jsonSchemaValidator,
       cacheHints: {
@@ -181,15 +184,37 @@ export function createToolBusServer(
     },
   );
 
-  server.setRequestHandler("tools/list", async () => ({
-    tools: listTools(view, {
-      workspace: deps.workspace !== undefined,
-      ...(deps.workspace?.supports ? { workspaceSupports: deps.workspace.supports } : {}),
-      providers: deps.workspace?.providers === true,
-    }),
-  }));
+  const host = {
+    workspace: deps.workspace !== undefined,
+    ...(deps.workspace?.supports ? { workspaceSupports: deps.workspace.supports } : {}),
+    providers: deps.workspace?.providers === true,
+  };
+  const ui = view.mcpApp;
+  const allowedNames = new Set(
+    ui ? listTools({ ...view, listing: "full" }, host).map(({ name }) => name) : [],
+  );
+  server.setRequestHandler("tools/list", async () => {
+    const tools = listTools(view, host);
+    if (!ui) return { tools };
+    const uiTools = await ui.tools(allowedNames);
+    const replaced = new Set(uiTools.map(({ name }) => name));
+    return { tools: [...tools.filter(({ name }) => !replaced.has(name)), ...uiTools] };
+  });
+
+  if (ui) {
+    server.setRequestHandler("resources/list", async () => ({ resources: [ui.resource] }));
+    server.setRequestHandler("resources/read", async ({ params }) => {
+      if (params.uri !== ui.resource.uri) {
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Unknown resource.");
+      }
+      return ui.read();
+    });
+  }
 
   server.setRequestHandler("tools/call", async (request) => {
+    if (ui?.handles(request.params.name, allowedNames)) {
+      return ui.call(request.params.name, request.params.arguments ?? {});
+    }
     // Who the client says it is. A 2026-07-28 request carries it in its
     // envelope, which the SDK writes onto the server before the handler
     // runs (it deprecates this accessor for the handler context's

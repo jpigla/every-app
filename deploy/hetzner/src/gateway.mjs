@@ -189,7 +189,24 @@ export function application({ baseHost, apps, settings, key, db, mcpClients, pro
       : app.adminGroup && await db.hasGroup(member, app.adminGroup);
     return elevated ? "admin" : "member";
   };
-  const toolBus = workspaceMcp && settings && createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools });
+  async function forwardOpenSeoMcp(request, row) {
+    if (!seoApp || !await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
+    const orgRole = await appRole(row, seoApp);
+    const identity = await mintIdentityJwt(key, {
+      audience: seoApp.workerName, issuer, channel: "api", scopes: row.scope === "mcp:read" ? ["mcp", "mcp:read"] : ["mcp"],
+      actor: { sub: row.client_id ? "oauth:" + row.client_id : "pat:openseo-hetzner" },
+      subject: { sub: row.subject, email: row.email, orgId: PORTAL_ORG, orgRole },
+    });
+    // Do not forward the client credential, browser cookies, or any of
+    // their trust headers. Only OpenSEO receives this minted API identity.
+    const headers = new Headers();
+    for (const name of ["accept", "content-type", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent"]) {
+      if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+    }
+    headers.set("x-everyapp-identity", identity);
+    return await fetchApp(new Request(request, { headers }), seoApp);
+  }
+  const toolBus = workspaceMcp && settings && createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools, forwardOpenSeoMcp, providerValues, google, settings });
   const mcpOAuth = (seoApp || toolBus) && settings && provider && createMcpOAuth({
     origin: issuer, memberIssuer: settings.issuer, redirects: mcpRedirects, store: mcpOAuthDb,
     workspaceEnabled: Boolean(toolBus), legacyAuthority: Boolean(oauth),
@@ -236,20 +253,7 @@ export function application({ baseHost, apps, settings, key, db, mcpClients, pro
       mcpActive++;
       try {
         if (row.workspace) return await toolBus.serve(request, row);
-        const orgRole = await appRole(row, seoApp);
-        const identity = await mintIdentityJwt(key, {
-          audience: seoApp.workerName, issuer, channel: "api", scopes: row.scope === "mcp:read" ? ["mcp", "mcp:read"] : ["mcp"],
-          actor: { sub: row.client_id ? "oauth:" + row.client_id : "pat:openseo-hetzner" },
-          subject: { sub: row.subject, email: row.email, orgId: PORTAL_ORG, orgRole },
-        });
-        // Do not forward the client credential, browser cookies, or any of
-        // their trust headers. Only OpenSEO receives this minted API identity.
-        const headers = new Headers();
-        for (const name of ["accept", "content-type", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent"]) {
-          if (request.headers.has(name)) headers.set(name, request.headers.get(name));
-        }
-        headers.set("x-everyapp-identity", identity);
-        return await fetchApp(new Request(request, { headers }), seoApp);
+        return await forwardOpenSeoMcp(request, row);
       } finally { mcpActive--; }
     }
     const transfer = transferEnabled && app?.appId === OPENSEO_ID &&

@@ -1,3 +1,4 @@
+import { workspaceAdminStore } from "./workspace-admin-store.mjs";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 
@@ -33,12 +34,22 @@ export async function migrate(pool, directory) {
   }
 }
 
+const workspaceGroupRows = `SELECT id, name, description FROM workspace_groups WHERE issuer=$1
+        UNION
+        SELECT group_name,group_name,'' FROM (
+          SELECT group_name FROM group_members WHERE issuer=$1
+          UNION SELECT group_name FROM group_grants WHERE left(group_name,4)<>'grp_'
+        ) legacy WHERE left(group_name,4)<>'grp_'`;
+
 export function store(pool) {
   return {
+    admin: workspaceAdminStore(pool),
     async health() {
       await pool.query("SELECT 1 FROM portal_migrations LIMIT 1");
     },
     async prune() {
+      await pool.query(`DELETE FROM workspace_admin_audit
+        WHERE at_ms < extract(epoch FROM now() - interval '90 days') * 1000`);
       await pool.query("DELETE FROM openseo_mcp_tokens WHERE expires_at <= now()");
       await pool.query("DELETE FROM openseo_google_attempts WHERE expires_at <= now()");
       await pool.query("DELETE FROM login_attempts WHERE expires_at <= now()");
@@ -231,9 +242,7 @@ export function store(pool) {
     async workspaceCounts(issuer) {
       return (await pool.query(`SELECT
         (SELECT count(*)::int FROM members WHERE issuer=$1) AS members,
-        (SELECT count(*)::int FROM (
-          SELECT group_name FROM group_members WHERE issuer=$1 UNION SELECT group_name FROM group_grants
-        ) groups) AS groups`, [issuer])).rows[0];
+        (SELECT count(*)::int FROM (${workspaceGroupRows}) groups) AS groups`, [issuer])).rows[0];
     },
     async workspaceMembers(issuer) {
       return (await pool.query(`SELECT m.subject AS id, m.verified_email AS email, NOT m.enabled AS deactivated,
@@ -242,11 +251,10 @@ export function store(pool) {
         WHERE m.issuer=$1 ORDER BY m.subject LIMIT 250`, [issuer])).rows;
     },
     async workspaceGroups(issuer) {
-      return (await pool.query(`SELECT name, name AS id,
-        (SELECT count(*)::int FROM group_members WHERE issuer=$1 AND group_name=name) AS members,
-        (SELECT count(*)::int FROM group_grants WHERE group_name=name) AS apps
-        FROM (SELECT group_name AS name FROM group_members WHERE issuer=$1
-          UNION SELECT group_name AS name FROM group_grants) groups ORDER BY name LIMIT 250`, [issuer])).rows;
+      return (await pool.query(`WITH workspace AS (${workspaceGroupRows}) SELECT id,name,description,
+        (SELECT count(*)::int FROM group_members WHERE issuer=$1 AND group_name=id) AS members,
+        (SELECT count(*)::int FROM group_grants WHERE group_name=id) AS apps
+        FROM workspace ORDER BY name,id LIMIT 250`, [issuer])).rows;
     },
     async isOpenSeoAdmin({ issuer, subject }) {
       return (await pool.query(`SELECT EXISTS (

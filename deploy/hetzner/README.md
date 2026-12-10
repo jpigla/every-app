@@ -17,7 +17,7 @@ Browser → bestehendes Traefik (TLS, exakte Hosts) → Loopback-Gateway
 | Better Auth und Cloudflare Access | authentik als OIDC-Provider, Authorization Code mit PKCE S256, State, Nonce, Signaturprüfung und hostgebundenen Sitzungen |
 | D1 und KV | Neues PostgreSQL-Schema für Portalmitglieder, Sitzungen und App-Freigaben. Kein Import von Upstream-D1/KV. |
 | Service Bindings, Dispatch und Worker-DNS | EveryApp-Perimeter mit fest konfigurierten privaten HTTP-Upstreams und je App eigenem Host. Signierte, kurzlebige RS256-Identität für genau eine Audience. |
-| TanStack-Verwaltung, Cloudflare-Installer, öffentliche App-Routen, generischer Provider- und WebSocket-Proxy, MCP/ToolBus, PAT, native Clients | Nicht portiert. Der OpenSEO-spezifische Pfad ist unten beschrieben. Launcher und App-Gateway sind getrennt von diesen Upstream-Funktionen. Keine Annahme, dass bestehende EveryApp-Worker unverändert laufen. |
+| TanStack-Verwaltung, Cloudflare-Installer, öffentliche App-Routen, generischer Provider- und WebSocket-Proxy, nativer MCP-Host, native Clients | Nur die unten beschriebenen Gateway-Bausteine sind portiert. Launcher und App-Gateway sind getrennt von diesen Upstream-Funktionen. Keine Annahme, dass bestehende EveryApp-Worker unverändert laufen. |
 
 Die App-Registry ist eine private Betriebsdatei. Rollen/Freigaben gehören in PostgreSQL. Die Toolbox fragt sie auf jeder App-Anfrage ab, auch wenn bereits eine Sitzung besteht. Eine Gruppe ist hier eine **Portalgruppe**, keine automatisch synchronisierte authentik-Gruppe. Änderungen in authentik allein sperren keine bestehende Toolbox-Sitzung. Für sofortige Sperren zusätzlich das Portalmitglied deaktivieren oder die App-Freigabe in PostgreSQL entziehen. Die Sitzung läuft höchstens 30 Minuten. Toolbox-Logout widerruft alle Toolbox-Sitzungen dieses Kontos, aber nicht die Sitzung in authentik.
 
@@ -152,10 +152,30 @@ eine vorhandene Gruppe ausschließlich dieser App zu. Der Gateway spricht nur ih
 signierten Tool-Vertrag am privaten Ziel. Er prüft ihre Freigabe bei Liste
 und Aufruf, erbt keine Adminrechte von einer anderen App und hält
 Kataloge höchstens 60 Sekunden im Speicher. Pro Gateway höchstens 16
-ToolBus-Apps. Die explizite Gruppe `workspace-admin` schaltet zusätzlich
-`everyapp_workspace_show`, `everyapp_workspace_users`,
-`everyapp_workspace_groups` und `everyapp_workspace_apps` frei.
-Andere administrative Cloud-Werkzeuge und Dienste sind hier nicht verdrahtet.
+ToolBus-Apps. Clients mit MCP-Apps-Aushandlung können über das Workspace-
+Token auch OpenSEO-Widgets öffnen. Geschützt sind die fest registrierte
+Widget-Ressource und die dazugehörigen Tools, nicht beliebige App-Pfade.
+
+Die explizite Gruppe `workspace-admin` ist vom App-Admin getrennt. Sie
+kann Workspace-Metadaten, App-Freigaben, Sign-in-Status, Audit und Activity
+lesen. Mit einem Schreib-Token kann sie direkte App-Freigaben, neu über MCP
+angelegte Gruppen und nicht privilegierte Mitgliedschaften verwalten. Die
+über `ops/workspace-admin.sh` eingerichteten Gruppen bleiben dem Betreiber
+vorbehalten. Eine Deaktivierung trennt Portal-Credentials vor einer
+möglichen Reaktivierung. Löschung entfernt Portalmitgliedschaft und
+Zugangsdaten, nicht OpenSEO-Projekte. Gruppen und direkte Freigaben können
+unabhängig voneinander Zugang erteilen.
+
+Provider-Einstellungen werden nur in der Betriebsumgebung geändert.
+`provider_list` liefert keine Secret-Werte. Die Google-Verbindung kann
+der Inhaber oder ein Workspace-Admin lokal entfernen. Bei Google selbst
+widerruft der Inhaber die Freigabe in seinen Kontoverbindungen. Audit-Daten
+der Migration 009 bleiben 90 Tage, einschließlich pseudonymer Mitglieds-IDs,
+ohne Tool-Argumente, Inhalte oder Zugangsdaten. Sie liegen im
+verschlüsselten Portal-Backup. Bei Restore seit der Sicherung erfolgte
+Sperren, Grant-Änderungen und Google-Trennungen vor Netzfreigabe nachziehen.
+Andere administrative Cloud-Werkzeuge wie Einladungen, Providerregistrierung
+und Budgets sind hier nicht verdrahtet.
 
 `OPENSEO_PUBLIC_REPORTS=1` nur zusammen mit derselben Freigabe im OpenSEO-Dienst
 einschalten. Öffentliche Routen sind auf OpenSEO und auf Report-/Embed-
