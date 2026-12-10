@@ -10,8 +10,8 @@ export function workspaceTools(db, apps, caller) {
     ["workspace_users", async (member) => ({ members: await db.workspaceMembers(member.issuer), invitations: [] })],
     ["workspace_groups", async (member) => ({ groups: await db.workspaceGroups(member.issuer) })],
     ["workspace_apps", () => ({
-      apps: [...apps.values()].map(({ appId, manifest, status, mcpTools }) =>
-        ({ id: appId, appId, name: manifest.name, status, everyone: false, mcpTools: appId === "openseo" || mcpTools })),
+      apps: [...apps.values()].map(({ appId, manifest, status, tools, mcpTools }) =>
+        ({ id: appId, appId, name: manifest.name, status, everyone: false, mcpTools: appId === "openseo" || tools || mcpTools })),
     })],
   ]);
   return {

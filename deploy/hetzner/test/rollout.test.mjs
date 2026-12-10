@@ -62,4 +62,10 @@ esac
     ...expected, "podman tag previous localhost/ard-toolbox:active", "systemctl --user restart ard-toolbox.service",
     expected.at(-1),
   ]);
+  assert.equal((await readFile(join(root, "data/rejected-image"), "utf8")).trim(), "candidate");
+  assert.equal((await run()).status, 0);
+  assert.deepEqual(await readCalls(), expected.slice(0, 3));
+  assert.equal((await run({}, ["--once"])).status, 0);
+  assert.deepEqual(await readCalls(), expected);
+
 });

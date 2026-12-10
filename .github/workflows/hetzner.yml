@@ -6,6 +6,7 @@ on:
       - 'deploy/hetzner/**'
       - 'packages/perimeter/src/**'
       - 'packages/sdk/src/**'
+      - 'packages/toolbus/src/**'
       - '.github/workflows/hetzner.yml'
   push:
     branches: [main]
@@ -51,6 +52,7 @@ jobs:
         env:
           ARD_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
       - run: for file in ops/*.sh authentik/*.sh; do bash -n "$file" || exit; done
+      - run: bash test/backup-scheduled.test.sh
       - run: docker build --file Containerfile ../..
 
   publish:

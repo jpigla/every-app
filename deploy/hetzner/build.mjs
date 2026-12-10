@@ -11,7 +11,7 @@ await build({
   format: "esm",
   outdir: "dist",
   outExtension: { ".js": ".mjs" },
-  external: ["pg", "openid-client"],
+  external: ["pg", "openid-client", "ws", "@modelcontextprotocol/server"],
   nodePaths: [path("node_modules")],
   alias: {
     "@every-app/sdk/internal": path("../../packages/sdk/src/internal/index.ts"),

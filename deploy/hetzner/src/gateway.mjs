@@ -7,7 +7,6 @@ import { pathToFileURL } from "node:url";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { createProviderProxy, OPENSEO_ID, parseProviderSettings, PORTAL_ORG, PROVIDER_PREFIX } from "./providers.mjs";
 import { createGoogleWorkspace, GOOGLE_ACCOUNTS, GOOGLE_CONNECT, googleStore } from "./google-workspace.mjs";
-import { socketHandler } from "./websocket.mjs";
 import pg from "pg";
 import { mintIdentityJwt } from "@every-app/sdk/internal";
 import { createMcpOAuth, MCP_AUTHORIZE, oauthStore, parseMcpRedirects } from "./mcp-oauth.mjs";
@@ -17,6 +16,11 @@ import { clearSession, createOidc, readCookie } from "./oidc.mjs";
 import { publicReportLimits, reportRoute } from "./public-reports.mjs";
 import { createWorkspaceToolBus } from "./toolbus.mjs";
 import { migrate, store } from "./store.mjs";
+import { bearer, escape, tokensPage } from "./pat.mjs";
+import { createAi, loadAiConfig, parseAiPolicy } from "./ai.mjs";
+export { createAi };
+import { createMcp } from "./mcp.mjs";
+import { attachWebSockets } from "./websocket.mjs";
 
 const DNS = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const APP_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -34,9 +38,9 @@ export function parseApps(baseHost, json) {
   const parsed = JSON.parse(json);
   if (!Array.isArray(parsed)) throw new Error("App registry must be an array");
   const apps = new Map();
-  for (const { id, name, target, mcpTools, adminGroup } of parsed) {
+  for (const { id, name, target, websocket = false, tools = false, ai, mcpTools, adminGroup } of parsed) {
     if (typeof id !== "string" || !APP_ID.test(id) || typeof name !== "string" || !name.trim()
-        || typeof target !== "string" || (mcpTools !== undefined && typeof mcpTools !== "boolean") || id === "everyapp"
+        || typeof websocket !== "boolean" || typeof tools !== "boolean" || typeof target !== "string" || (mcpTools !== undefined && typeof mcpTools !== "boolean") || id === "everyapp"
         || (adminGroup !== undefined && (typeof adminGroup !== "string" || !APP_ID.test(adminGroup)))) throw new Error("Invalid app registry entry");
     const upstream = new URL(target);
     const [a, b] = upstream.hostname.split(".").map(Number);
@@ -46,20 +50,18 @@ export function parseApps(baseHost, json) {
         || upstream.search || upstream.hash) throw new Error("App target must be an internal HTTP origin");
     const hostname = `${id}.${baseHost}`;
     if (apps.has(hostname)) throw new Error("Duplicate app hostname");
-    apps.set(hostname, { upstream, hostname, appId: id, adminGroup, mcpTools: mcpTools === true, workerName: `every-ard-${id}`, tier: "service_binding",
+    apps.set(hostname, { upstream, hostname, appId: id, websocket, tools, ai: ai === undefined ? null : parseAiPolicy(ai), adminGroup, mcpTools: mcpTools === true, workerName: `every-ard-${id}`, tier: "service_binding",
       scope: "org", organizationId: "ard", status: "active", manifest: { id, name } });
   }
   return apps;
 }
-
-const escape = (value) => value.replace(/[&<>"']/g, (char) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 
 function portal(apps) {
   const links = apps.map((app) => `<li><a href="https://${app.hostname}/">${escape(app.manifest.name)}</a></li>`).join("");
   return new Response(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>ARD SEO-Toolbox</title><h1>ARD SEO-Toolbox</h1>
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
+<p><a href="/_ard/tokens">Persönliche Zugriffstoken</a></p>
 ${apps.some((app) => app.appId === OPENSEO_ID) ? '<p><a href="/_ard/openseo-mcp">OpenSEO MCP</a></p>' : ""}
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
     "content-type": "text/html; charset=utf-8",
@@ -131,6 +133,38 @@ async function fetchApp(request, app) {
 export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db),
     providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false, publicReports = false, workspaceMcp = false, fetchTools }) {
   const issuer = `https://${baseHost}`;
+  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps });
+  function credential(request) {
+    const pat = bearer(request);
+    if (!settings || (request.headers.has("authorization") && (!pat || request.headers.has("cookie")))) return null;
+    return pat ? db.pat(pat, settings.issuer) :
+      db.session(readCookie(request), new URL(request.url).host, settings.issuer);
+  }
+  async function access(row, app) {
+    return !!row && (!row.app_id || row.app_id === app.appId) && db.mayOpen(row, app.appId);
+  }
+  function perimeter(request, app, transport) {
+    return handleGatewayRequest(request, {
+      env: {}, issuer, privateKeyPem: key, launcherUrl: issuer,
+      resolveApp: async () => app,
+      fetcherFor: () => ({ fetch: transport }),
+      thirdParty: {
+        startSession: (incoming) => {
+          const wanted = new URL(incoming.url);
+          return provider.login(wanted.origin, wanted.pathname + wanted.search);
+        },
+      },
+      authenticator: {
+        sessionCookieNames: ["__Host-ard_session"],
+        authenticate: async () => {
+          const row = await credential(request);
+          return row && { sub: row.subject, email: row.email, orgId: "ard", orgRole: await appRole(row, app),
+            row, ...(row.app_id ? { credential: { kind: "pat", channel: "api", actor: `pat:${row.id}`, scopes: [row.scope] } } : {}) };
+        },
+        hasAppAccess: ({ row }) => access(row, app),
+      },
+    });
+  }
   const seoApp = apps.get(`${OPENSEO_ID}.${baseHost}`);
   const google = seoApp && createGoogleWorkspace({ values: providerValues, portalOrigin: issuer,
     appOrigin: `https://${seoApp.hostname}`, store: googleDb, fetchGoogle });
@@ -161,7 +195,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
   });
   let mcpActive = 0;
   const limitPublicReport = publicReportLimits();
-  return async (request, healthProbe = false, upgradeTo = null) => {
+  const handle = async (request, healthProbe = false) => {
     const url = new URL(request.url);
     const host = url.host;
     const app = apps.get(host);
@@ -180,7 +214,10 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       if (handled) return handled;
     }
     if (isPortal && url.pathname === MCP_ROUTE) {
-      if ((!seoApp && !toolBus) || !settings || !mcpDb) return new Response(null, { status: 404 });
+      if (bearer(request) && mcp) return mcp(request);
+      if ((!seoApp && !toolBus) || !settings || !mcpDb) {
+        return mcp ? mcp(request) : new Response(null, { status: 404 });
+      }
       if (!["POST", "GET", "DELETE"].includes(request.method)) return new Response(null, { status: 405 });
       const row = await authenticateMcp(request, settings.issuer, mcpDb) ?? await mcpOAuth?.authenticate(request);
       if (!row || (row.workspace ? !toolBus : !seoApp || !await db.mayOpen(row, OPENSEO_ID))) {
@@ -212,7 +249,13 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
         !/^Bearer [A-Za-z0-9_-]{43}$/.test(request.headers.get("authorization") ?? ""))) {
       return new Response(null, { status: 401 });
     }
-    if (!transfer && !SAFE.has(request.method) && request.headers.get("origin") !== url.origin) {
+    const hasAuth = request.headers.has("authorization");
+    const clientToken = bearer(request);
+    if (!transfer && app && app.appId !== OPENSEO_ID && hasAuth && (!clientToken || request.headers.has("cookie"))) {
+      return new Response(null, { status: 401 });
+    }
+    if (!transfer && !SAFE.has(request.method) && request.headers.get("origin") !== url.origin &&
+        !(app && app.appId !== OPENSEO_ID && clientToken && !request.headers.has("origin"))) {
       return new Response("Origin nicht erlaubt", { status: 403 });
     }
     if (!provider) return new Response("OIDC ist noch nicht eingerichtet", { status: 503 });
@@ -255,6 +298,15 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     if (isPortal && url.pathname === "/_ard/signed-out" && request.method === "GET") {
       return new Response("Aus der ARD SEO-Toolbox abgemeldet.", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
+    if (url.pathname === "/api/ai" || url.pathname.startsWith("/api/ai/")) return new Response(null, { status: 404 });
+    if (isPortal && url.pathname === "/_ard/tokens") {
+      const row = !hasAuth && await session();
+      if (!row) {
+        if (request.method === "GET" && !hasAuth) return provider.login(url.origin, url.pathname);
+        return new Response(null, { status: 401 });
+      }
+      return tokensPage(request, row, { db, apps });
+    }
     if (url.pathname === "/_ard" || url.pathname.startsWith("/_ard/")) return new Response(null, { status: 404 });
 
     if (isPortal) {
@@ -267,9 +319,13 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
         await db.mayOpen(row, entry.appId) ? entry : null));
       return portal(visible.filter(Boolean));
     }
+    if (app.appId !== OPENSEO_ID) {
+      if (request.headers.has("upgrade")) return new Response(null, { status: 400 });
+      return perimeter(request, app, (outgoing) => fetchApp(outgoing, app));
+    }
     const publicReport = publicReports && app.appId === OPENSEO_ID &&
       reportRoute(url.pathname, request.method);
-    if (publicReport && !upgradeTo) {
+    if (publicReport) {
       if (request.headers.has("authorization") || request.headers.has("upgrade")) {
         return new Response(null, { status: 400 });
       }
@@ -291,11 +347,8 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     // Browser sessions only. Do not let a client-supplied bearer select the
     // perimeter's non-cookie CSRF branch.
-    if ((!transfer && request.headers.has("authorization")) || (request.headers.has("upgrade") && !upgradeTo)) {
+    if ((!transfer && request.headers.has("authorization")) || request.headers.has("upgrade")) {
       return new Response(null, { status: 400 });
-    }
-    if (upgradeTo && (app.appId !== OPENSEO_ID || !url.pathname.startsWith("/agents/"))) {
-      return new Response(null, { status: 404 });
     }
     const reportMap = app.appId === OPENSEO_ID && request.method === "GET" && REPORT_MAP.test(url.pathname);
     const isPublicRoute = transfer || reportMap;
@@ -304,7 +357,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       resolveApp: async () => isPublicRoute ? { ...app, manifest: {
         ...app.manifest, public: [{ path: url.pathname, methods: [request.method] }],
       } } : app,
-      fetcherFor: () => ({ fetch: (outgoing) => upgradeTo ? upgradeTo(outgoing, app) : fetchApp(outgoing, app) }),
+      fetcherFor: () => ({ fetch: (outgoing) => fetchApp(outgoing, app) }),
       thirdParty: {
         startSession: (incoming) => {
           const wanted = new URL(incoming.url);
@@ -332,21 +385,56 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     return response;
   };
+  handle.websocket = async (request) => {
+    const url = new URL(request.url);
+    const app = apps.get(url.host);
+    if (!app || (app.appId === OPENSEO_ID ? !url.pathname.startsWith("/agents/") : !app.websocket) ||
+        url.pathname === "/_ard" || url.pathname.startsWith("/_ard/")) return { status: 404 };
+    if (!provider) return { status: 503 };
+    if (request.headers.has("authorization") &&
+        (app.appId === OPENSEO_ID || !bearer(request) || request.headers.has("cookie"))) return { status: 401 };
+    if ((app.appId === OPENSEO_ID || request.headers.has("origin")) &&
+        request.headers.get("origin") !== url.origin) return { status: app.appId === OPENSEO_ID ? 400 : 403 };
+    request.headers.delete("accept");
+    let headers;
+    const response = await perimeter(request, app, async (outgoing) => {
+      const signed = outgoing.headers.get("x-everyapp-identity");
+      if (signed) headers = { "x-everyapp-identity": signed, "x-forwarded-host": app.hostname, "x-forwarded-proto": "https" };
+      return new Response(null, { status: 204 });
+    });
+    if (!headers) return { status: response.status };
+    const target = new URL(app.upstream);
+    target.protocol = "ws:";
+    target.pathname = url.pathname;
+    target.search = url.search;
+    return { target, headers, ...(app.appId === OPENSEO_ID ? { lifetimeMs: 110_000 } : {}), stillAllowed: async () => {
+      const row = await credential(request);
+      return (!row?.app_id || row.scope === "*") && await access(row, app);
+    } };
+  };
+  return handle;
 }
 
-export function serverFor(handler) {
+function incomingUrl(incoming, privateBinding = false) {
+  const name = privateBinding ? "x-ard-app-host" : "host";
+  const host = incoming.headers[name];
+  const healthProbe = !privateBinding && host?.match(/^127\.0\.0\.1(?::\d+)?$/) != null;
+  if ((!healthProbe && !DNS.test(host ?? "")) || incoming.headersDistinct[name]?.length !== 1 ||
+      !incoming.url?.startsWith("/") || incoming.url.startsWith("//") || incoming.url.includes("\\")) return null;
+  return { url: new URL(`https://${host}${incoming.url}`), healthProbe };
+}
+
+export function serverFor(handler, options) {
   const server = http.createServer({ requestTimeout: 65_000, headersTimeout: 10_000 }, async (incoming, res) => {
     const abort = new AbortController();
     res.on("close", () => abort.abort());
     try {
-      const host = incoming.headers.host;
-      const healthProbe = host?.match(/^127\.0\.0\.1(?::\d+)?$/) != null;
-      if ((!healthProbe && !DNS.test(host ?? "")) || incoming.headersDistinct.host?.length !== 1 ||
-          !incoming.url?.startsWith("/") || incoming.url.startsWith("//") || incoming.url.includes("\\")) {
+      const parsed = incomingUrl(incoming, options?.privateBinding);
+      if (!parsed) {
         res.writeHead(400, noStore).end();
         return;
       }
-      const url = new URL(`https://${host}${incoming.url}`);
+      const { url, healthProbe } = parsed;
       const body = ["GET", "HEAD"].includes(incoming.method) ? null : Readable.toWeb(incoming);
       const request = new Request(url, { method: incoming.method, headers: incoming.headers,
         signal: abort.signal, ...(body ? { body, duplex: "half" } : {}) });
@@ -368,11 +456,14 @@ export function serverFor(handler) {
       else res.destroy();
     }
   });
-  const sockets = socketHandler(handler, (host) => DNS.test(host ?? ""));
-  server.on("upgrade", sockets.upgrade);
+  server.closeWebSockets = attachWebSockets(server, (incoming) => {
+    const parsed = incomingUrl(incoming, options?.privateBinding);
+    if (!parsed || parsed.healthProbe) return null;
+    return new Request(parsed.url, { headers: incoming.headers });
+  }, handler.websocket, options);
   const close = server.close.bind(server);
   server.close = (...args) => {
-    sockets.close();
+    server.closeWebSockets();
     return close(...args);
   };
   return server;
@@ -385,7 +476,7 @@ async function main() {
   const privateKey = createPrivateKey(key);
   if (privateKey.asymmetricKeyType !== "rsa" || privateKey.asymmetricKeyDetails.modulusLength < 2048 ||
       !key.startsWith("-----BEGIN PRIVATE KEY-----")) throw new Error("Expected an RSA PKCS#8 private key");
-  const pool = new pg.Pool({ host: "10.89.0.10", user: "portal", database: "portal",
+  const pool = new pg.Pool({ host: process.env.PORTAL_DB_HOST ?? "10.89.0.10", user: "portal", database: "portal",
     password: (await readFile("/run/portal/postgres-password", "utf8")).trim(),
     connectionTimeoutMillis: 5000, statement_timeout: 5_000 });
   pool.on("error", () => console.error("PostgreSQL connection lost"));
@@ -409,8 +500,18 @@ async function main() {
     transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1",
     publicReports: process.env.OPENSEO_PUBLIC_REPORTS === "1",
     workspaceMcp: process.env.EVERYAPP_WORKSPACE_MCP === "1" }));
+  // The host publishes only port 8080. The SDK binding uses this private
+  // listener over the per-app Podman network.
+  const ai = [...apps.values()].some((app) => app.ai)
+    ? serverFor(createAi({ baseHost, apps, db, settings, key, config: await loadAiConfig(new URL("file:///run/portal/")) }), { privateBinding: true })
+    : null;
+  ai?.listen(8081, "0.0.0.0");
   server.listen(8080, "0.0.0.0");
-  process.on("SIGTERM", () => server.close(async () => { await pool.end(); process.exit(0); }));
+  process.on("SIGTERM", () => {
+    server.closeWebSockets();
+    Promise.all([server, ai].filter(Boolean).map((listener) => new Promise((resolve) => listener.close(resolve))))
+      .then(async () => { await pool.end(); process.exit(0); });
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

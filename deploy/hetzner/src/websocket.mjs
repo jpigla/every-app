@@ -1,109 +1,90 @@
-import http from "node:http";
-import { createHash } from "node:crypto";
+import { WebSocket, WebSocketServer } from "ws";
 
-const MAX_SOCKETS = 64;
-const HANDSHAKE_TIMEOUT = 5000;
-// Do not keep a connection beyond the signed identity's 120s lifetime.
-const SOCKET_LIFETIME = 110_000;
-const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_MESSAGE = 1024 * 1024;
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const VALID_KEY = /^[A-Za-z0-9+/]{22}==$/;
 
-export function socketHandler(handler, validHost) {
+export function attachWebSockets(server, toRequest, authorize, { recheckMs = 5_000 } = {}) {
+  const selected = new WeakMap();
+  const options = { maxPayload: MAX_MESSAGE, perMessageDeflate: false };
   const clients = new Set();
-  let closing = false;
-  const upgrade = async (incoming, client, head) => {
-    const reject = (status) => {
-      if (!client.destroyed) client.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-    };
-    client.on("error", () => client.destroy());
-    const host = incoming.headers.host;
-    const key = incoming.headers["sec-websocket-key"];
-    if (!validHost(host) || incoming.headersDistinct.host?.length !== 1 ||
-        incoming.method !== "GET" || incoming.headers.upgrade?.toLowerCase() !== "websocket" ||
+  const wss = new WebSocketServer({ ...options, noServer: true, clientTracking: false,
+    handleProtocols: (_, req) => selected.get(req) || false });
+  const reject = (socket, code, word) => {
+    if (!socket.destroyed) socket.end(`HTTP/1.1 ${code} ${word}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  };
+  server.on("upgrade", (incoming, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    if (!authorize) return socket.destroy();
+    // Reject invalid handshakes before contacting an app.
+    if (incoming.method !== "GET" || incoming.headers.upgrade?.toLowerCase() !== "websocket" ||
+        !incoming.headers.connection?.split(",").some((v) => v.trim().toLowerCase() === "upgrade") ||
         incoming.headers["sec-websocket-version"] !== "13" ||
-        !/^[A-Za-z0-9+/]{22}==$/.test(key ?? "") ||
-        !incoming.url?.startsWith("/agents/") || incoming.url.includes("\\") ||
-        incoming.headers.origin !== `https://${host}` ||
-        incoming.headers["content-length"] !== undefined || incoming.headers["transfer-encoding"] !== undefined) {
-      return reject(400);
-    }
-    const url = new URL(`https://${host}${incoming.url}`);
-    if (!url.pathname.startsWith("/agents/")) return reject(400);
-    if (closing) return reject(503);
-    if (clients.size >= MAX_SOCKETS) return reject(429);
-    clients.add(client);
-    let backend;
-    let attempt;
-    let handshakeDeadline;
-    const deadline = setTimeout(() => client.destroy(), SOCKET_LIFETIME);
-    client.once("close", () => {
-      clients.delete(client);
-      clearTimeout(deadline);
-      clearTimeout(handshakeDeadline);
-      backend?.destroy();
-      attempt?.destroy();
-    });
-    client.pause();
-    try {
-      const request = new Request(url, { headers: incoming.headers });
-      const result = await handler(request, false, (outgoing, app) => {
-        if (client.destroyed) return new Response(null, { status: 408 });
-        const target = new URL(app.upstream);
-        target.pathname = url.pathname;
-        target.search = url.search;
-        const protocols = outgoing.headers.get("sec-websocket-protocol");
-        const headers = {
-          connection: "Upgrade", upgrade: "websocket", origin: url.origin,
-          "sec-websocket-version": "13", "sec-websocket-key": key,
-          "x-forwarded-host": host, "x-forwarded-proto": "https",
-          "x-everyapp-identity": outgoing.headers.get("x-everyapp-identity"),
-          ...(protocols ? { "sec-websocket-protocol": protocols } : {}),
-        };
-        attempt = http.request(target, { headers });
-        handshakeDeadline = setTimeout(() => attempt.destroy(new Error("Handshake timed out")), HANDSHAKE_TIMEOUT);
-        attempt.once("error", () => { if (!backend) reject(502); });
-        attempt.once("response", (response) => {
-          clearTimeout(handshakeDeadline);
-          response.destroy();
-          reject(response.statusCode === 401 || response.statusCode === 403 ? response.statusCode : 502);
-        });
-        attempt.once("upgrade", (response, socket, upstreamHead) => {
-          clearTimeout(handshakeDeadline);
-          if (client.destroyed) { socket.destroy(); return; }
-          const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
-          const protocol = response.headers["sec-websocket-protocol"];
-          if (response.statusCode !== 101 || response.headers.upgrade?.toLowerCase() !== "websocket" ||
-              response.headers["sec-websocket-accept"] !== accept || response.headers["sec-websocket-extensions"] ||
-              (protocol && !protocols?.split(",").map((value) => value.trim()).includes(protocol))) {
-            socket.destroy();
-            reject(502);
-            return;
-          }
-          backend = socket;
-          backend.on("error", () => backend.destroy());
-          backend.once("close", () => client.destroy());
-          client.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
-            `Sec-WebSocket-Accept: ${accept}\r\n` +
-            (protocol ? `Sec-WebSocket-Protocol: ${protocol}\r\n` : "") + "\r\n");
-          if (head.length) backend.write(head);
-          if (upstreamHead.length) client.write(upstreamHead);
-          client.pipe(backend);
-          backend.pipe(client);
-        });
-        attempt.end();
-        // Internal acknowledgement. The real upgrade is relayed above.
-        return new Response(null, { status: 204 });
+        !VALID_KEY.test(incoming.headers["sec-websocket-key"] ?? "") ||
+        incoming.headersDistinct["sec-websocket-key"]?.length !== 1) return reject(socket, 400, "Bad Request");
+    const protocolHeader = incoming.headers["sec-websocket-protocol"];
+    const protocols = protocolHeader === undefined ? [] : protocolHeader.split(",").map((v) => v.trim());
+    if (protocols.length > 8 || !protocols.every((v) => v.length <= 128 && TOKEN.test(v)) ||
+        new Set(protocols).size !== protocols.length) return reject(socket, 400, "Bad Request");
+    if (clients.size >= 128) return reject(socket, 503, "Service Unavailable");
+    clients.add(socket);
+    socket.once("close", () => clients.delete(socket));
+    socket.pause();
+    const timeout = setTimeout(() => socket.destroy(), 12_000);
+    socket.once("close", () => clearTimeout(timeout));
+
+    void (async () => {
+      const request = toRequest(incoming);
+      if (!request) return reject(socket, 400, "Bad Request");
+      const result = await authorize(request);
+      if (socket.destroyed) return;
+      if (!result.target) return reject(socket, result.status, "Upgrade Refused");
+      const upstream = new WebSocket(result.target, protocols, { ...options, headers: result.headers,
+        handshakeTimeout: 5_000, followRedirects: false });
+      let downstream, checker, expiry;
+      const stop = () => {
+        clearInterval(checker);
+        clearTimeout(expiry);
+        upstream.terminate();
+        downstream?.terminate();
+        socket.destroy();
+      };
+      socket.once("close", stop);
+      upstream.on("error", () => {
+        if (!downstream) return reject(socket, 502, "Bad Gateway");
+        stop();
       });
-      if (result.status !== 204) {
-        await result.body?.cancel();
-        reject([400, 401, 403, 404].includes(result.status) ? result.status : 503);
-      }
-    } catch { reject(503); }
-  };
-  return {
-    upgrade,
-    close() {
-      closing = true;
-      for (const client of clients) client.destroy();
-    },
-  };
+      upstream.once("open", () => {
+        if (socket.destroyed) return stop();
+        selected.set(incoming, upstream.protocol);
+        try {
+          wss.handleUpgrade(incoming, socket, head, (client) => {
+            downstream = client;
+            clearTimeout(timeout);
+            let checking = false;
+            if (result.lifetimeMs) expiry = setTimeout(stop, result.lifetimeMs);
+            checker = setInterval(async () => {
+              if (checking) return;
+              checking = true;
+              try { if (!await result.stillAllowed()) stop(); }
+              catch { stop(); } finally { checking = false; }
+            }, recheckMs);
+            const forward = (receiver) => (data, binary) => {
+              if (receiver.readyState !== WebSocket.OPEN || receiver.bufferedAmount > MAX_MESSAGE) return stop();
+              receiver.send(data, { binary }, (error) => { if (error) stop(); });
+            };
+            upstream.on("message", forward(client));
+            client.on("message", forward(upstream));
+            client.on("error", stop);
+            client.on("close", stop);
+            socket.resume();
+          });
+        } catch { stop(); }
+      });
+      upstream.on("close", () => { if (downstream) stop(); });
+    })().catch(() => reject(socket, 503, "Service Unavailable"));
+  });
+  const drain = () => { for (const socket of clients) socket.destroy(); };
+  server.on("close", drain);
+  return drain;
 }

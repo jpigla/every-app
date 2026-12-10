@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 cd "${ARD_TOOLBOX_ROOT:-/srv/apps/ard-toolbox}"
 exec 9>data/deploy.lock
 flock -n 9
@@ -21,6 +22,10 @@ podman "${pull_options[@]}" "$image"
 new="$(podman image inspect "$image" --format '{{.Id}}')"
 previous="$(podman image inspect "$local_image" --format '{{.Id}}')"
 [[ "$new" != "$previous" ]] || exit 0
+if [[ -z "${1:-}" && -f data/rejected-image ]] && [[ "$new" == "$(cat data/rejected-image)" ]]; then
+  echo 'Skipping previously rejected image; use --once for an intentional retry.' >&2
+  exit 0
+fi
 # Keep the previous image and require an encrypted pre-deploy backup.
 src/deploy/hetzner/ops/backup.sh
 podman tag "$previous" localhost/ard-toolbox:rollback
@@ -30,8 +35,11 @@ healthy() {
     --max-time 3 http://127.0.0.1:18442/health
 }
 if systemctl --user restart ard-toolbox.service && healthy; then
+  rm -f -- data/rejected-image
   exit 0
 fi
+# Do not restart the same known-bad digest on every timer tick.
+printf '%s\n' "$new" > data/rejected-image
 podman tag "$previous" "$local_image"
 if systemctl --user restart ard-toolbox.service && healthy; then
   echo 'Previous image restored and healthy.' >&2
