@@ -27,6 +27,8 @@ case "$name:$*" in
   'podman:image inspect ghcr.io/jpigla/every-app-hetzner:main --format {{index .Labels "org.opencontainers.image.revision"}}')
     echo "\${TEST_REVISION:-bad}" ;;
 
+  podman:image\\ inspect\\ ghcr.io/jpigla/every-app-hetzner@sha256:*)
+    echo "\${TEST_REVISION:-bad}" ;;
   backup.sh:*) exit "\${TEST_BACKUP_EXIT:-0}" ;;
   curl:*) exit "\${TEST_CURL_EXIT:-0}" ;;
 esac
@@ -76,6 +78,16 @@ esac
   assert.equal((await run({ ARD_EXPECTED_REVISION:revision }, ["--once"])).status,1);
   assert.equal((await readCalls()).some((line) => /backup|tag |restart/.test(line)),false);
   assert.equal((await run({ ARD_EXPECTED_REVISION:revision, TEST_REVISION:revision }, ["--once"])).status,0);
+  const reference = "ghcr.io/jpigla/every-app-hetzner@sha256:" + "b".repeat(64);
+  assert.equal((await run({ARD_EXPECTED_REVISION:revision},["--check-image"])).status,2);
+  assert.deepEqual(await readCalls(),[]);
+  const checked = await run({ARD_EXPECTED_REVISION:revision,TEST_REVISION:revision,ARD_TOOLBOX_IMAGE:reference},["--check-image"]);
+  assert.equal(checked.status,0,checked.stderr);
+  assert.match(checked.stdout,/No service was changed/);
+  assert.deepEqual(await readCalls(),[
+    "podman pull " + reference,
+    'podman image inspect ' + reference + ' --format {{index .Labels "org.opencontainers.image.revision"}}',
+  ]);
   assert.equal((await run({ TEST_BACKUP_EXIT:"42" }, ["--rollback"])).status,42);
   assert.equal((await readFile(join(root,"config/enable-auto-deploy"),"utf8")).trim(),"enabled");
   assert.equal((await run({}, ["--rollback"])).status,0);

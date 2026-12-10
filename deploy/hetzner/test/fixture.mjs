@@ -25,7 +25,7 @@ export async function listen(server) {
   return server.address().port;
 }
 
-export async function fixture({ mcpClients: registrations } = {}) {
+export async function fixture({ mcpClients: registrations, remote } = {}) {
   if (!database) throw new Error("Provide ARD_TEST_DATABASE_URL pointing to a disposable PostgreSQL cluster");
   const admin = new pg.Pool({ connectionString: database });
   const name = "ard_test_" + randomUUID().replaceAll("-", "");
@@ -145,7 +145,7 @@ export async function fixture({ mcpClients: registrations } = {}) {
   const backendPort = await listen(backend);
   apps.get(appHost).upstream = new URL(`http://127.0.0.1:${backendPort}`);
   const makeServer = () => serverFor(application({
-    baseHost: host, apps, settings, key, db, mcpClients, provider: createOidc(settings, db, async () => config),
+    baseHost: host, apps, settings, key, db, mcpClients, remote, provider: createOidc(settings, db, async () => config),
   }), { recheckMs: 100 });
   let server = makeServer();
   const port = await listen(server);

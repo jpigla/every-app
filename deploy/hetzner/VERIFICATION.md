@@ -72,3 +72,11 @@ Der [Funktionsabgleich](CAPABILITIES.md) unterscheidet den neuen PR-Stand, verbl
 - MCP-OAuth mit Test-IdP, registriertem Test-Client und PostgreSQL geprüft. Discovery, Browser-Zustimmung bzw. Ablehnung, S256, Resource- und Redirect-Bindung, Einmaltausch bei paralleler Verwendung, Lese-/Schreibgrenze, eigener und fremder Widerruf sowie Mitgliedssperre geprüft. Keine Freigabe mit einem allgemeinen App-Token oder für ein fremdes Ziel. Der produktive OAuth-Client ist nicht registriert.
 - Registry-Paketabfrage 404, kein Paket-Zugang am Dienstkonto eingerichtet. Der vorherige Commit `f7bf76e` bestand den Hetzner-`verify`-Job, Lint, Typ- und Unit-Checks. `publish` wurde im PR erwartungsgemäß übersprungen. Manueller Rückweg mit expliziter Pause und optionaler Prüfung des zu erwartenden OCI-Commit-Labels ergänzt und per Skript-Fixture geprüft. Kein produktiver Rollout, keine Änderung an den bestehenden Units.
 - Echte KI-Anbieteraufrufe weiter offen. In der Gateway-Konfiguration war keine der vorgesehenen Provider-Schlüsseldateien hinterlegt.
+
+
+## Nachtrag – externe MCP-Lesewerkzeuge und Registry-Vorabtest
+
+- ToolBus mit einem simulierten externen MCP-Provider und echter Wegwerf-PostgreSQL geprüft. Ein freigegebenes Lesewerkzeug lässt sich aufrufen. Nicht gelistete, schreibende oder widersprüchlich klassifizierte Werkzeuge fehlen. Ungültige Argumente, Redirects und Antworten mit dem Anbieter-Token werden abgewiesen. Nach Entzug der App-Freigabe geht kein weiterer Aufruf zum Anbieter.
+- Transporttest bestätigt die feste IPv4, TLS-Hostname und Header-Trennung. Keine echte Provider-Adresse, kein produktives Provider-Token und keine Produktionskonfiguration geändert.
+- Vorabprüfung `--check-image` auf die feste GHCR-Referenz und den OCI-Commit-Label begrenzt. Skripttest belegt Pull und Prüfung ohne Backup, Tag-Wechsel, Restart oder Timeränderung. Der Publish-Job vergleicht künftig Commit- und `main`-Manifest und schreibt den Digest in die Zusammenfassung. Die Buildx-Abfrage wurde an einem öffentlichen, gepinnten Basisimage geprüft. Die echten GHCR-Paket-Pulls auf Hetzner scheitern weiter mit 403, die API meldet 404.
+- PR-Stand `24a3e5f6` bestand den Hetzner-`verify`-Job, Lint, Typ- und Unit-Checks. Der Publish-Job wurde im PR übersprungen. Produktionsdienste unverändert, Refresh nicht aktiviert.

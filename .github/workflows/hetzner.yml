@@ -81,3 +81,8 @@ jobs:
             --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:main" .
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:main"
+          release_digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{.Manifest.Digest}}')"
+          main_digest="$(docker buildx imagetools inspect "$IMAGE:main" --format '{{.Manifest.Digest}}')"
+          [[ "$release_digest" =~ ^sha256:[a-f0-9]{64}$ && "$release_digest" == "$main_digest" ]]
+          printf '### Verified Hetzner image\n\n- Commit: `%s`\n- Image: `%s@%s`\n' \
+            "$GITHUB_SHA" "$IMAGE" "$release_digest" >> "$GITHUB_STEP_SUMMARY"

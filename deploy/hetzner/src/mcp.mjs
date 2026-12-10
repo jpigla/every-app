@@ -15,12 +15,12 @@ async function invoke(app, request) {
     headers: { "content-type": "application/json", [authHeader]: request.headers.get(authHeader) }, body: request.body });
 }
 
-export function createMcp({ db, settings, signing, apps, oauth }) {
+export function createMcp({ db, settings, signing, apps, oauth, remote }) {
   const cache = new Map(), byId = new Map([...apps.values()].map((app) => [app.appId, app]));
   const serve = createToolBusHttp({
     signing,
-    invokeApp: (app, request) => invoke(byId.get(app.appId), request),
-    onCatalogDrift: (app) => cache.delete(app.appId),
+    invokeApp: (app, request) => remote?.has(app.appId) ? remote.invoke(app,request) : invoke(byId.get(app.appId), request),
+    onCatalogDrift: (app) => { cache.delete(app.appId); remote?.invalidate(app.appId); },
     audit: (event) => console.log("toolbus", event.callId, event.appId ?? "-", event.decision, event.outcome),
   });
   async function catalog(app) {
@@ -45,11 +45,12 @@ export function createMcp({ db, settings, signing, apps, oauth }) {
     const row = pat ? await db.pat(pat, settings.issuer) : await oauth?.credential(mcpBearer(request));
     if (!row) return new Response(null, { status: 401, headers: { "www-authenticate": oauth?.challenge ?? "Bearer" } });
     if (!await db.mayOpen(row, row.app_id) || !byId.has(row.app_id)) return new Response(null, { status: 403 });
-    const record = await catalog(byId.get(row.app_id));
+    const [record, external] = await Promise.all([catalog(byId.get(row.app_id)),remote?.list(row.app_id)]);
+    const visible = [...(record ? [record] : []), ...(external ?? [])];
     const principal = {
       userId: row.subject, email: row.email, organizationId: "ard", orgRole: "member",
       credential: { kind: pat ? "pat" : "oauth", id: row.id }, access: ["*", "mcp:read mcp:write"].includes(row.scope) ? "write" : "read", appScope: "selected",
     };
-    return serve(request, gatewaySurfaceView(principal, record ? [record] : []));
+    return serve(request, gatewaySurfaceView(principal, visible));
   };
 }

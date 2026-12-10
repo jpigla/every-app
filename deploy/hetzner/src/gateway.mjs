@@ -11,8 +11,9 @@ import { clearSession, createOidc, readCookie } from "./oidc.mjs";
 import { migrate, store } from "./store.mjs";
 import { bearer, escape, tokensPage } from "./pat.mjs";
 import { createAi, loadAiConfig, parseAiPolicy } from "./ai.mjs";
-export { createAi, parseMcpClients };
+export { createAi, parseMcpClients, parseRemoteMcp, pinnedMcpFetch, remoteMcpAdapters };
 import { createMcpOAuth, parseMcpClients } from "./mcp-oauth.mjs";
+import { parseRemoteMcp, pinnedMcpFetch, remoteMcpAdapters } from "./mcp-remote.mjs";
 import { createMcp } from "./mcp.mjs";
 import { attachWebSockets } from "./websocket.mjs";
 
@@ -98,10 +99,10 @@ async function fetchApp(request, app) {
   return new Response(response.body, { status: response.status, headers: safe });
 }
 
-export function application({ baseHost, apps, settings, key, db, mcpClients, provider = settings && createOidc(settings, db) }) {
+export function application({ baseHost, apps, settings, key, db, mcpClients, remote, provider = settings && createOidc(settings, db) }) {
   const issuer = `https://${baseHost}`;
   const oauth = settings && mcpClients?.size ? createMcpOAuth({ issuer: settings.issuer, base: issuer, db, clients:mcpClients }) : null;
-  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps, oauth });
+  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps, oauth, remote });
   function credential(request) {
     const pat = bearer(request);
     if (!settings || (request.headers.has("authorization") && (!pat || request.headers.has("cookie")))) return null;
@@ -298,7 +299,13 @@ async function main() {
   let mcpClients;
   try { mcpClients = parseMcpClients(await readFile("/run/portal/mcp-oauth-clients.json","utf8"),apps); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
-  const server = serverFor(application({ baseHost, apps, settings, key, db, mcpClients }));
+  let remoteFile;
+  try { remoteFile = await readFile("/run/portal/mcp-providers.json","utf8"); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  const remote = remoteFile === undefined ? undefined : remoteMcpAdapters(await parseRemoteMcp(
+    remoteFile, apps, (name) => readFile(`/run/portal/${name}`,"utf8"),
+  ));
+  const server = serverFor(application({ baseHost, apps, settings, key, db, mcpClients, remote }));
   // The host publishes only port 8080. The SDK binding uses this private
   // listener over the per-app Podman network.
   const ai = [...apps.values()].some((app) => app.ai)

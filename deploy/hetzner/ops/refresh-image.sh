@@ -8,7 +8,7 @@ mode=${1:-}
 [[ $# -le 1 ]] || exit 2
 case "$mode" in
   "") [[ -s config/enable-auto-deploy ]] || exit 0 ;;
-  --once|--rollback) ;;
+  --once|--rollback|--check-image) ;;
   *) exit 2 ;;
 esac
 image="${ARD_TOOLBOX_IMAGE:-ghcr.io/jpigla/every-app-hetzner:main}"
@@ -46,8 +46,14 @@ if [[ "$mode" == --rollback ]]; then
   exit 1
 fi
 
-if [[ -n "${ARD_EXPECTED_REVISION:-}" ]] && [[ "$mode" != --once || ! "$ARD_EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
-  echo 'Expected revision must be the full Git SHA in --once mode.' >&2
+if [[ "$mode" == --check-image ]] &&
+   [[ ! "$image" =~ ^ghcr\.io/jpigla/every-app-hetzner@sha256:[0-9a-f]{64}$ || -z "${ARD_EXPECTED_REVISION:-}" ]]; then
+  echo 'Image verification requires a GHCR manifest digest and the full release commit.' >&2
+  exit 2
+fi
+if [[ -n "${ARD_EXPECTED_REVISION:-}" ]] &&
+   [[ ( "$mode" != --once && "$mode" != --check-image ) || ! "$ARD_EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+  echo 'Expected revision must be the full Git SHA in --once or --check-image mode.' >&2
   exit 2
 fi
 pull_options=(pull)
@@ -61,6 +67,10 @@ podman "${pull_options[@]}" "$image"
 if [[ -n "${ARD_EXPECTED_REVISION:-}" ]]; then
   revision="$(podman image inspect "$image" --format '{{index .Labels "org.opencontainers.image.revision"}}')"
   [[ "$revision" == "$ARD_EXPECTED_REVISION" ]] || { echo 'OCI revision does not match the reviewed release.' >&2; exit 1; }
+fi
+if [[ "$mode" == --check-image ]]; then
+  printf 'Verified pull and OCI revision %s (%s). No service was changed.\n' "$ARD_EXPECTED_REVISION" "$image"
+  exit 0
 fi
 new="$(podman image inspect "$image" --format '{{.Id}}')"
 previous="$(podman image inspect "$local_image" --format '{{.Id}}')"
