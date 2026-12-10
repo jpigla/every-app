@@ -25,7 +25,27 @@ export function inviteStore(pool) {
       return (await pool.query(`SELECT id,email,role,expires_at AS "expiresAt" FROM workspace_invites
         WHERE issuer=$1 ORDER BY (expires_at>now()) DESC,expires_at,id LIMIT 100`, [issuer])).rows;
     },
-    async release({ issuer, subject }, id) {
+    async reserveMail(issuer, recipientKey) {
+      const db = await pool.connect();
+      try {
+        await db.query("BEGIN");
+        await db.query("SELECT pg_advisory_xact_lock($1)", [WORKSPACE_LOCK]);
+        // The native self-hosted invitation budget is per recipient and
+        // per gateway. Retain the same failure-inclusive UTC-day limits.
+        const { rowCount } = await db.query(`WITH today AS (SELECT (now() AT TIME ZONE 'UTC')::date AS day)
+          INSERT INTO workspace_invitation_mail_attempts (issuer,day,recipient_key)
+          SELECT $1,day,$2 FROM today WHERE (SELECT count(*) FROM workspace_invitation_mail_attempts a
+            WHERE a.issuer=$1 AND a.day=today.day) < 2000
+          AND (SELECT count(*) FROM workspace_invitation_mail_attempts a
+            WHERE a.issuer=$1 AND a.day=today.day AND a.recipient_key=$2) < 5`, [issuer,recipientKey]);
+        await db.query("COMMIT");
+        return rowCount === 1;
+      } catch (error) {
+        await db.query("ROLLBACK");
+        throw error;
+      } finally { db.release(); }
+    },
+    async rotateCode({ issuer, subject }, id) {
       // Called only by the authenticated browser. Rotation invalidates any
       // earlier handoff, including an OIDC flow that hasn't finished yet.
       const code = randomBytes(32).toString("base64url");
@@ -120,7 +140,7 @@ export async function invitePage(request, { provider, member, db, oidcIssuer }) 
   if (input?.size !== 1) return new Response(null, { status: 400, headers });
   if (input.has("id")) {
     if (!member) return new Response(null, { status: 403, headers });
-    const code = await db.invites.release(member, input.get("id"));
+    const code = await db.invites.rotateCode(member, input.get("id"));
     return code ? page("<h1>Einmalcode zur privaten Übergabe</h1><pre>" + code + "</pre>") : new Response(null, { status: 404, headers });
   }
   const code = input.get("code");

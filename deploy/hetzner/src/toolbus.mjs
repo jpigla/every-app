@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { IDENTITY_HEADER, SYSTEM_HEADER, TOOLS_CALL_PATH, TOOLS_LIST_PATH } from "@every-app/sdk/internal";
 import { createToolBusHttp, fetchAppCatalog, gatewaySurfaceView } from "@every-app/toolbus";
 
-export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, forwardOpenSeoMcp, providerValues, google, settings, fetchTools = fetch }) {
+export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, forwardOpenSeoMcp, providerValues, google, settings, invitationMailer, fetchTools = fetch }) {
   const available = [...apps.values()].filter((app) => app.appId === "openseo" || app.tools || app.mcpTools);
   if (available.length > 16) throw new Error("Too many ToolBus apps");
   const registry = new Map(available.map((app) => [app.appId, app]));
@@ -50,7 +50,7 @@ export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, forward
     const decisions = await Promise.all(available.map((app) => db.mayOpen(member, app.appId, connection)));
     return available.filter((_, index) => decisions[index]);
   };
-  const workspace = workspaceTools(db, apps, () => caller.getStore()?.member, { issuer, providerValues, google, settings });
+  const workspace = workspaceTools(db, apps, () => caller.getStore()?.member, { issuer, providerValues, google, settings, invitationMailer });
   function audit({ appId, tool, callId, decision, reason, outcome, risk }) {
     console.info(JSON.stringify({ evt: "toolbus.call", appId, callId, decision, reason, outcome }));
     const context = caller.getStore();

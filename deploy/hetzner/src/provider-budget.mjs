@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 
 const utcMonth = () => new Date().toISOString().slice(0,7);
 const MAX_MICROS = 1_000_000_000_000;
+const pricedProviders = new Set(["dataforseo", "treg", "openrouter"]);
+export const providerReportsPrice = (id) => pricedProviders.has(id);
 const finiteCost = (micro) => typeof micro === "number" && Number.isFinite(micro) && micro >= 0 &&
   micro <= MAX_MICROS ? Math.round(micro) : null;
 
@@ -57,6 +59,7 @@ export function usageStore(pool) {
     async admit(issuer, app, provider, subject) {
       const db = await pool.connect();
       const month = utcMonth(), id = randomUUID();
+      const priced = providerReportsPrice(provider);
       try {
         await db.query("BEGIN");
         await db.query("SELECT pg_advisory_xact_lock($1)", [WORKSPACE_LOCK]);
@@ -79,12 +82,23 @@ export function usageStore(pool) {
                 WHERE issuer=$1 AND event_type='cap.reached' AND app_id=$2 AND target=$3)`,
             [issuer,app,capKey]);
           } else if (totals.uncertain) denied = "app_usage_reconciliation_required";
-          else if (totals.busy) denied = "rate_limited";
+          else if (priced && totals.busy) denied = "rate_limited";
         }
-        if (!denied) await db.query("INSERT INTO workspace_provider_inflight (id,issuer,app_id,month) VALUES ($1,$2,$3,$4)", [id,issuer,app,month]);
+        if (!denied && priced) await db.query("INSERT INTO workspace_provider_inflight (id,issuer,app_id,month) VALUES ($1,$2,$3,$4)", [id,issuer,app,month]);
         await db.query("COMMIT");
         if (denied) return { denied };
+        if (!priced) return {
+          async record() {
+            await pool.query(`INSERT INTO workspace_provider_usage (issuer,app_id,month,provider,subject,calls,unknown,cost_micros)
+              VALUES ($1,$2,$3,$4,$5,1,0,0)
+              ON CONFLICT (issuer,app_id,month,provider,subject) DO UPDATE SET calls=workspace_provider_usage.calls+1`,
+            [issuer,app,month,provider,subject ?? ""]);
+          },
+        };
         return {
+          async discard() {
+            await pool.query("DELETE FROM workspace_provider_inflight WHERE id=$1", [id]);
+          },
           async finish(cost) {
             const price = finiteCost(cost);
             // Deleting the reservation makes duplicate settlement a no-op.

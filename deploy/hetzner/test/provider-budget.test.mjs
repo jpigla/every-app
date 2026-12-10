@@ -82,3 +82,20 @@ test("unknown costs or a lost settlement pause capped traffic until operator rec
     assert.equal((await f.db.usage.report({ issuer }, month, ["openseo"])).apps[0].costMicros, 600);
     assert((await admit()).finish);
   });
+
+test("uncounted-provider admission cannot leave a reconciliation lease", { skip: !hasDatabase }, async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  await f.pool.query("INSERT INTO workspace_provider_caps VALUES ($1,'openseo',10000,false)", [issuer]);
+  const check = () => f.db.usage.admit(issuer, "openseo", "context");
+  const stoppedBeforeDispatch = await check();
+  assert.equal(typeof stoppedBeforeDispatch.record, "function");
+  const dispatched = await check();
+  await dispatched.record();
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM workspace_provider_inflight")).rows[0].n, 0);
+  const known = await f.db.usage.admit(issuer, "openseo", "openrouter");
+  await known.finish(10000);
+  assert.equal((await check()).denied, "app_monthly_cap_exceeded");
+  const report = await f.db.usage.report({ issuer }, undefined, ["openseo"]);
+  assert.equal(report.providers.find((row) => row.provider === "context").calls, 1);
+});

@@ -52,6 +52,7 @@ export function store(pool) {
       await pool.query("SELECT 1 FROM portal_migrations LIMIT 1");
     },
     async prune() {
+      await pool.query("DELETE FROM workspace_invitation_mail_attempts WHERE day < (now() AT TIME ZONE 'UTC')::date - 7");
       await pool.query("DELETE FROM workspace_provider_inflight WHERE month < to_char((now() AT TIME ZONE 'UTC') - interval '90 days','YYYY-MM')");
       await pool.query(`DELETE FROM workspace_admin_audit
         WHERE at_ms < extract(epoch FROM now() - interval '90 days') * 1000`);

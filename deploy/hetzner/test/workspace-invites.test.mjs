@@ -55,11 +55,11 @@ test("invitation code and verified OIDC identity are both required; cancellation
     assert.equal(await f.db.mayOpen({ issuer, subject: correct.sub }, "probe"), false);
     assert.equal((await redeem(code, correct)).status, 403);
     const canceled = (await invite("canceled@example.test")).invitation.id;
-    const canceledCode = await f.db.invites.release(actor, canceled);
+    const canceledCode = await f.db.invites.rotateCode(actor, canceled);
     await change("uninvite", { invitation: canceled });
     assert.equal((await redeem(canceledCode, { sub: "removed", email: "canceled@example.test" })).status, 403);
     const expired = (await invite("expired@example.test")).invitation.id;
-    const expiredCode = await f.db.invites.release(actor, expired);
+    const expiredCode = await f.db.invites.rotateCode(actor, expired);
     await f.pool.query("UPDATE workspace_invites SET expires_at=now() WHERE id=$1", [expired]);
     assert.equal((await redeem(expiredCode, { sub: "expired", email: "expired@example.test" })).status, 403);
     assert.notEqual((await invite("expired@example.test")).invitation.id, expired);

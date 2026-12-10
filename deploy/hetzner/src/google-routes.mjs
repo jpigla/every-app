@@ -31,5 +31,5 @@ export function googleRoute(path, search, method, values) {
     if (upstream.searchParams.has(key)) return null;
   }
   if (maps && values.GOOGLE_MAPS_API_KEY) upstream.searchParams.set("key", values.GOOGLE_MAPS_API_KEY);
-  return { upstream, maps, oauth: !maps, auth: maps && values.GOOGLE_MAPS_API_KEY ? { headers: {} } : null };
+  return { upstream, id: maps ? "google-maps" : "google-workspace", maps, oauth: !maps, auth: maps && values.GOOGLE_MAPS_API_KEY ? { headers: {} } : null };
 }

@@ -196,3 +196,55 @@ test("canceling a streaming response records an unknown charge if usage never ar
   await result.body.cancel();
   assert.deepEqual(prices, [null]);
 });
+
+test("the monthly gate applies to Google reads, without counting them as failed price reports", async () => {
+  let allowed = true, connected = true, upstreamCalls = 0, tokenReads = 0;
+  const prices = [];
+  const proxy = createProviderProxy({
+    values: { token }, issuer, memberIssuer: "https://id.example.test",
+    google: { access: async () => { tokenReads++; return connected ? "google-fixture" : null; } },
+    mayOpen: (user) => user === "member",
+    admitProvider: async (id, subject) => {
+      assert.equal(id, "google-workspace");
+      assert.equal(subject, "member");
+      return allowed ? { record: async () => prices.push(0) } : { denied: "app_monthly_cap_exceeded" };
+    },
+    fetchUpstream: async (_url, req) => {
+      upstreamCalls++;
+      assert.equal(req.headers.get("authorization"), "Bearer google-fixture");
+      return Response.json({ siteEntry: [] });
+    },
+  });
+  const call = () => proxy(makeRequest("/api/integrations/google-workspace/www.googleapis.com/webmasters/v3/sites",
+    { method: "GET", headers: { "x-everyapp-user": "member" } }));
+  assert.equal((await (await call()).json()).siteEntry.length, 0);
+  assert.deepEqual(prices, [0]);
+  allowed = false;
+  const refused = await call();
+  assert.equal(refused.status, 429);
+  assert.equal(refused.headers.get("x-everyapp-error"), "app_monthly_cap_exceeded");
+  assert.equal(upstreamCalls, 1);
+  assert.equal(tokenReads, 1);
+  allowed = true;
+  connected = false;
+  assert.equal((await call()).status, 401);
+  assert.deepEqual(prices, [0]);
+  assert.equal(upstreamCalls, 1);
+});
+
+test("the cap blocks Context but never admits Map Tiles into the OpenSEO dollar ledger", async () => {
+  const calls = [];
+  const proxy = createProviderProxy({ values: { token, GOOGLE_MAPS_API_KEY: "maps-key", CONTEXT_API_KEY: "context-key" },
+    issuer, admitProvider: async (id) => {
+      assert.equal(id, "context");
+      return { denied: "app_monthly_cap_exceeded" };
+    },
+    fetchUpstream: async (url) => {
+      calls.push(url.hostname);
+      return Response.json({ session: "maps-fixture" });
+    },
+  });
+  assert.equal((await proxy(makeRequest("/api/integrations/context/api.context.dev/v1/scrape"))).status, 429);
+  assert.equal((await proxy(makeRequest("/api/integrations/google-maps/tile.googleapis.com/v1/createSession"))).status, 200);
+  assert.deepEqual(calls, ["tile.googleapis.com"]);
+});

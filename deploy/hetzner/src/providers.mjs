@@ -1,4 +1,4 @@
-import { providerCost } from "./provider-budget.mjs";
+import { providerCost, providerReportsPrice } from "./provider-budget.mjs";
 import { timingSafeEqual } from "node:crypto";
 import {
   CATALOG, GATEWAY_ERROR_HEADER, IDENTITY_HEADER, ORG_HEADER, USER_HEADER,
@@ -177,15 +177,26 @@ export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, 
     if (active >= 12) return refusal(429, "rate_limited");
     active++;
 
-    let handedOff = false, lease, metering;
+    let handedOff = false, lease, metering, dispatched = false;
     let released = false;
     const release = () => {
       if (!released) { released = true; active--; }
     };
     async function settle() {
-      if (!lease?.finish) return;
-      const finish = lease.finish;
+      if (!lease) return;
+      const { finish, discard, record } = lease;
       lease = null;
+      if (!dispatched) {
+        try { await discard?.(); }
+        catch { console.warn(JSON.stringify({ evt: "provider.budget_release_failed" })); }
+        return;
+      }
+      if (record) {
+        try { await record(); }
+        catch { console.warn(JSON.stringify({ evt: "provider.usage_write_failed" })); }
+        return;
+      }
+      if (!finish) return;
       const price = metering?.end() ?? null;
       // The receipt is idempotent even if the first write committed but
       // its response was lost. Do not retry the actual provider request.
@@ -195,7 +206,7 @@ export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, 
       }
     }
     try {
-      if (admitProvider && ["dataforseo", "treg", "openrouter"].includes(route.id)) {
+      if (admitProvider && !route.maps) {
         lease = await admitProvider(route.id, subject);
         if (lease.denied) return refusal(429, lease.denied, lease.denied === "app_monthly_cap_exceeded"
           ? "OpenSEO reached its UTC monthly cap for provider-reported spend."
@@ -213,6 +224,7 @@ export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, 
       const accept = request.headers.get("accept");
       if (accept) headers.set("accept", accept);
       if (body) headers.set("content-type", "application/json");
+      dispatched = true;
       const response = await fetchUpstream(route.upstream, {
         method: request.method, body, headers, redirect: "manual",
         signal: AbortSignal.any([request.signal, AbortSignal.timeout(90_000)]),
@@ -221,7 +233,7 @@ export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, 
         await google.invalidateAccess(googleMember, access);
       }
       const contentType = response.headers.get("content-type") ?? "";
-      if (lease) metering = providerCost(route.id, contentType, response.headers.get("x-treg-cost-micro"));
+      if (lease?.finish && providerReportsPrice(route.id)) metering = providerCost(route.id, contentType, response.headers.get("x-treg-cost-micro"));
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
         return refusal(502, "provider_redirect_denied");

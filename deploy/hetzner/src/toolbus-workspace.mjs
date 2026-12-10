@@ -1,3 +1,4 @@
+import { tryMailInvitation } from "./invitation-mail.mjs";
 import { WorkspaceRefusal } from "./workspace-admin-store.mjs";
 
 const pack = (data) => ({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
@@ -17,7 +18,7 @@ function settingsStatus(names, values, showState = true) {
   return names.map((name) => ({ name, ...(showState ? { set: Boolean(values?.[name]) } : {}) }));
 }
 
-export function workspaceTools(db, apps, caller, { issuer, providerValues, google, settings } = {}) {
+export function workspaceTools(db, apps, caller, { issuer, providerValues, google, settings, invitationMailer } = {}) {
   const configuredApps = new Map([...apps.values()].map((app) => [app.appId, app]));
   const appIds = [...configuredApps.keys()];
   const knownApp = (id) => {
@@ -32,9 +33,13 @@ export function workspaceTools(db, apps, caller, { issuer, providerValues, googl
   const handlers = new Map([
     ["workspace_show", async (member) => ({
       organization: { id: "ard", name: "ARD SEO-Toolbox", slug: "ard" },
-      role: await db.workspaceRole(member), email: { configured: false }, linkedDev: "off", composio: "off",
+      role: await db.workspaceRole(member), email: { configured: Boolean(invitationMailer) }, linkedDev: "off", composio: "off",
       counts: { ...(await db.workspaceCounts(member.issuer)), apps: apps.size },
     })],
+    ["workspace_invite", async (member, args) => {
+      const result = await db.admin.change(member, "invite", args, appIds);
+      return { ...result, mailed: await tryMailInvitation(db, member, result.invitation, invitationMailer) };
+    }],
     ["workspace_users", async (member) => ({ members: await db.workspaceMembers(member.issuer), invitations: await db.invites.list(member.issuer) })],
     ["workspace_groups", async (member) => ({ groups: await db.workspaceGroups(member.issuer) })],
     ["workspace_apps", () => ({
@@ -87,7 +92,7 @@ export function workspaceTools(db, apps, caller, { issuer, providerValues, googl
     });
   }
   for (const action of ["app_access_set", "group_create", "group_set", "group_delete", "group_members_set",
-    "group_apps_set", "deactivate", "reactivate", "remove", "role", "invite", "uninvite", "app_cap", "cap_default"]) {
+    "group_apps_set", "deactivate", "reactivate", "remove", "role", "uninvite", "app_cap", "cap_default"]) {
     handlers.set("workspace_" + action, (member, args) => db.admin.change(member, action, args, appIds));
   }
 

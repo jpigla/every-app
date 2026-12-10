@@ -1,3 +1,4 @@
+import { createInvitationMailer, parseInvitationMail } from "./invitation-mail.mjs";
 import { INVITE_PATH, invitePage } from "./workspace-invites.mjs";
 import http from "node:http";
 import { isIPv4 } from "node:net";
@@ -135,7 +136,7 @@ async function fetchApp(request, app) {
 }
 
 export function application({ baseHost, apps, settings, key, db, mcpClients, provider = settings && createOidc(settings, db),
-    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false, publicReports = false, workspaceMcp = false, fetchTools }) {
+    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false, publicReports = false, workspaceMcp = false, fetchTools, invitationMailer }) {
   const issuer = `https://${baseHost}`;
   const oauth = settings && mcpClients?.size ? createAppOAuth({ issuer: settings.issuer, base: issuer, db, clients:mcpClients }) : null;
   const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps, oauth });
@@ -208,7 +209,7 @@ export function application({ baseHost, apps, settings, key, db, mcpClients, pro
     headers.set("x-everyapp-identity", identity);
     return await fetchApp(new Request(request, { headers }), seoApp);
   }
-  const toolBus = workspaceMcp && settings && createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools, forwardOpenSeoMcp, providerValues, google, settings });
+  const toolBus = workspaceMcp && settings && createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools, forwardOpenSeoMcp, providerValues, google, settings, invitationMailer });
   const mcpOAuth = (seoApp || toolBus) && settings && provider && createMcpOAuth({
     origin: issuer, memberIssuer: settings.issuer, redirects: mcpRedirects, store: mcpOAuthDb,
     workspaceEnabled: Boolean(toolBus), legacyAuthority: Boolean(oauth),
@@ -520,7 +521,14 @@ async function main() {
     throw error;
   });
   const providerValues = providerFile === null ? null : parseProviderSettings(providerFile);
-  const server = serverFor(application({ baseHost, apps, settings, key, db, mcpClients, providerValues, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
+  const mailFile = await readFile("/run/portal/invitation-mail.json", "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  const invitationMailer = mailFile === null || !settings ? null : createInvitationMailer(
+    parseInvitationMail(mailFile), `https://${baseHost}`, (recipient) => db.invites.reserveMail(settings.issuer, recipient),
+  );
+  const server = serverFor(application({ baseHost, apps, settings, key, db, mcpClients, providerValues, invitationMailer, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
     mcpOAuthDb, mcpRedirects: parseMcpRedirects(process.env.OPENSEO_MCP_REDIRECT_URIS),
     transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1",
     publicReports: process.env.OPENSEO_PUBLIC_REPORTS === "1",

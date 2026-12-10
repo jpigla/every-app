@@ -186,7 +186,19 @@ liefert eine Einladungs-ID und keine Zugangsdaten. Im Portal unter
 privat übergeben. Der Eingeladene gibt den Code dort ein und meldet sich
 mit der verifizierten eingeladenen E-Mail bei authentik an. Ein Code ist
 nach Neuausgabe, Widerruf, Ablauf oder erfolgreicher Annahme ungültig.
-Der Gateway versendet keine E-Mail. Einladungen gewähren keine implizite
+Optional versendet der Gateway direkt beim Anlegen die Einladung
+über Resend. Der Betreiber hinterlegt dafür in der bereits schreibgeschützt
+gemounteten Gateway-Konfiguration `invitation-mail.json` mit
+`{"from":"sender@example.invalid","apiKey":"re_…"}`. Er braucht eine bei
+Resend verifizierte Absenderadresse und einen Versand-API-Key. Die Datei
+gehört nur in den geschützten Config-Mount, nicht in Git. Ist sie nicht
+vorhanden oder quittiert Resend die Anfrage nicht mit Erfolg, meldet MCP
+`mailed: false`; die Einladung bleibt manuell nutzbar. Es gibt keinen
+automatischen Neuversand. Es gelten fünf Versandversuche pro Adresse
+und 2.000 pro Gateway und UTC-Tag, einschließlich Fehlversuchen. Eine
+nicht verfügbare Budgetprüfung unterbindet den Versand. `mailed: true` bedeutet Providerannahme, nicht
+bestätigte Zustellung. Ein neuer Code im Portal widerruft auch den
+gegebenenfalls bereits versandten Code. Einladungen gewähren keine implizite
 App-Freigabe. Der Owner kann mit `everyapp_workspace_role` einen zweiten
 Owner ernennen. Die eigene Rolle lässt sich nicht ändern. Direkte
 Operator-Eingriffe müssen weiterhin mindestens einen aktiven Owner erhalten.
@@ -194,7 +206,10 @@ Operator-Eingriffe müssen weiterhin mindestens einen aktiven Owner erhalten.
 Für OpenSEO setzen `everyapp_workspace_cap_default` und
 `everyapp_workspace_app_cap` die UTC-Monatsgrenze in USD, ablesbar in
 `everyapp_workspace_usage`. Beobachtet werden die gemeldeten Preise von
-DataForSEO, OpenRouter und treg. Bei aktivem Cap hat die App höchstens einen
+DataForSEO, OpenRouter und treg. Die Sperre gilt auch für Context und
+Google Search Console/GA4. Diese Verträge liefern keine Preise für das
+Ledger. Maps hat einen separat beschränkten API-Key und wird hier nicht
+budgetiert. Bei aktivem Cap hat die App höchstens einen
 neuen bepreisten Aufruf gleichzeitig. Der letzte begonnene Aufruf kann
 die Grenze überschreiten. Fehlt ein Kostenbeleg, setzt der Gateway bei aktivem Cap weitere Aufrufe
 aus. Abgelaufene Reservierungen lösen dieselbe Sperre aus.
