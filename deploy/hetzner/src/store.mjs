@@ -39,6 +39,8 @@ export function store(pool) {
       await pool.query("SELECT 1 FROM portal_migrations LIMIT 1");
     },
     async prune() {
+      await pool.query("DELETE FROM openseo_mcp_tokens WHERE expires_at <= now()");
+      await pool.query("DELETE FROM openseo_google_attempts WHERE expires_at <= now()");
       await pool.query("DELETE FROM login_attempts WHERE expires_at <= now()");
       await pool.query("DELETE FROM sessions WHERE expires_at <= now()");
     },
@@ -53,9 +55,12 @@ export function store(pool) {
         RETURNING verifier, nonce, return_to`, [hash(state), hash(browser), host])).rows[0];
     },
     async openSession(token, issuer, subject, email, host) {
-      return (await pool.query(`INSERT INTO sessions (token_hash, issuer, subject, email, host)
-        SELECT $1, issuer, subject, $4, $5 FROM members
-        WHERE issuer=$2 AND subject=$3 AND enabled`, [hash(token), issuer, subject, email, host])).rowCount === 1;
+      return (await pool.query(`WITH verified AS (
+        UPDATE members SET verified_email=$4 WHERE issuer=$2 AND subject=$3 AND enabled
+        RETURNING issuer, subject
+      )
+        INSERT INTO sessions (token_hash, issuer, subject, email, host)
+        SELECT $1, issuer, subject, $4, $5 FROM verified`, [hash(token), issuer, subject, email, host])).rowCount === 1;
     },
     async session(token, host, issuer) {
       if (!token) return null;
@@ -71,6 +76,18 @@ export function store(pool) {
         OR EXISTS (SELECT 1 FROM group_members gm JOIN group_grants gg USING (group_name)
                   WHERE gm.issuer=m.issuer AND gm.subject=m.subject AND gg.app_id=$3))
         ) AS allowed`, [issuer, subject, appId])).rows[0].allowed;
+    },
+    async openseoTransferMembers(issuer) {
+      const result = await pool.query(`WITH latest AS (
+        SELECT m.subject AS id, lower(m.verified_email) AS email
+        FROM members m
+        WHERE m.issuer=$1 AND m.verified_email IS NOT NULL AND m.enabled
+          AND (EXISTS (SELECT 1 FROM app_grants a WHERE a.issuer=m.issuer AND a.subject=m.subject AND a.app_id='openseo')
+            OR EXISTS (SELECT 1 FROM group_members gm JOIN group_grants gg USING (group_name)
+                        WHERE gm.issuer=m.issuer AND gm.subject=m.subject AND gg.app_id='openseo'))
+      ), counted AS (SELECT id, email, count(*) OVER (PARTITION BY email) AS n FROM latest)
+      SELECT id, email, '' AS name, 'member' AS role FROM counted WHERE n = 1`, [issuer]);
+      return result.rows;
     },
     async isOpenSeoAdmin({ issuer, subject }) {
       return (await pool.query(`SELECT EXISTS (

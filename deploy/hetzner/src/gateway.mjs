@@ -6,8 +6,11 @@ import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { createProviderProxy, OPENSEO_ID, parseProviderSettings, PORTAL_ORG, PROVIDER_PREFIX } from "./providers.mjs";
+import { createGoogleWorkspace, GOOGLE_ACCOUNTS, GOOGLE_CONNECT, googleStore } from "./google-workspace.mjs";
 import { socketHandler } from "./websocket.mjs";
 import pg from "pg";
+import { mintIdentityJwt } from "@every-app/sdk/internal";
+import { authenticateMcp, MCP_ROUTE, MCP_SETTINGS, mcpSettings, mcpStore, mcpUnauthorized } from "./openseo-mcp.mjs";
 import { handleGatewayRequest } from "../../../packages/perimeter/src/gateway.ts";
 import { clearSession, createOidc, readCookie } from "./oidc.mjs";
 import { migrate, store } from "./store.mjs";
@@ -15,6 +18,8 @@ import { migrate, store } from "./store.mjs";
 const DNS = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const APP_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
+const REPORT_MAP = /^\/report-map\/[0-9.~a-f-]+\/(?:copyright|\d+\/\d+\/\d+)$/;
+const TRANSFER_PATH = "/api/every-app-transfer";
 const PROXIED_METHODS = new Set([...SAFE, "POST", "PUT", "PATCH", "DELETE"]);
 const noStore = { "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
 const inbound = ["accept", "accept-language", "content-type", "range", "if-range", "origin", "sec-fetch-site", "x-everyapp-identity"];
@@ -51,6 +56,7 @@ function portal(apps) {
   return new Response(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>ARD SEO-Toolbox</title><h1>ARD SEO-Toolbox</h1>
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
+${apps.some((app) => app.appId === OPENSEO_ID) ? '<p><a href="/_ard/openseo-mcp">OpenSEO MCP</a></p>' : ""}
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
     "content-type": "text/html; charset=utf-8",
     // Browsers send Origin: null on a form POST from a no-referrer page.
@@ -69,6 +75,19 @@ async function fetchApp(request, app) {
   for (const key of inbound) if (request.headers.has(key)) headers.set(key, request.headers.get(key));
   if (app.appId === OPENSEO_ID && request.headers.get("x-tsr-serverfn") === "true") {
     headers.set("x-tsr-serverfn", "true");
+  }
+  if (app.appId === OPENSEO_ID && publicUrl.pathname === MCP_ROUTE) {
+    for (const key of ["mcp-protocol-version", "mcp-method", "mcp-name", "user-agent"]) {
+      if (request.headers.has(key)) headers.set(key, request.headers.get(key));
+    }
+  }
+  if (app.appId === OPENSEO_ID && publicUrl.pathname === TRANSFER_PATH) {
+    for (const key of ["authorization", "x-everyapp-public"]) {
+      if (request.headers.has(key)) headers.set(key, request.headers.get(key));
+    }
+  }
+  if (app.appId === OPENSEO_ID && REPORT_MAP.test(publicUrl.pathname) && request.headers.has("x-everyapp-public")) {
+    headers.set("x-everyapp-public", request.headers.get("x-everyapp-public"));
   }
   headers.set("accept-encoding", "identity");
   headers.set("x-forwarded-host", app.hostname);
@@ -104,14 +123,19 @@ async function fetchApp(request, app) {
 }
 
 export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db),
-    providerValues, fetchUpstream }) {
+    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, transferEnabled = false }) {
   const issuer = `https://${baseHost}`;
   const seoApp = apps.get(`${OPENSEO_ID}.${baseHost}`);
+  const google = seoApp && createGoogleWorkspace({ values: providerValues, portalOrigin: issuer,
+    appOrigin: `https://${seoApp.hostname}`, store: googleDb, fetchGoogle });
   const providerProxy = seoApp && settings && providerValues ? createProviderProxy({
-    values: providerValues, issuer, audience: seoApp.workerName,
+    values: providerValues, issuer, memberIssuer: settings.issuer, google, audience: seoApp.workerName,
     publicKeys: [createPublicKey(key).export({ type: "spki", format: "pem" })],
-    mayOpen: (subject) => db.mayOpen({ issuer: settings.issuer, subject }, OPENSEO_ID), fetchUpstream,
+    mayOpen: (subject) => db.mayOpen({ issuer: settings.issuer, subject }, OPENSEO_ID),
+    listTransferMembers: transferEnabled ? () => db.openseoTransferMembers(settings.issuer) : null,
+    fetchUpstream,
   }) : null;
+  let mcpActive = 0;
   return async (request, healthProbe = false, upgradeTo = null) => {
     const url = new URL(request.url);
     const host = url.host;
@@ -126,7 +150,37 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       return providerProxy ? providerProxy(request) : new Response(null, { status: 404 });
     }
     if (!PROXIED_METHODS.has(request.method)) return new Response(null, { status: 405 });
-    if (!SAFE.has(request.method) && request.headers.get("origin") !== url.origin) {
+    if (isPortal && url.pathname === MCP_ROUTE) {
+      if (!seoApp || !settings || !mcpDb) return new Response(null, { status: 404 });
+      if (!["POST", "GET", "DELETE"].includes(request.method)) return new Response(null, { status: 405 });
+      const row = await authenticateMcp(request, settings.issuer, mcpDb);
+      if (!row || !await db.mayOpen(row, OPENSEO_ID)) return mcpUnauthorized();
+      if (mcpActive >= 8) return new Response(null, { status: 429 });
+      mcpActive++;
+      try {
+        const orgRole = await db.isOpenSeoAdmin(row) ? "admin" : "member";
+        const identity = await mintIdentityJwt(key, {
+          audience: seoApp.workerName, issuer, channel: "api", scopes: ["mcp"],
+          actor: { sub: "pat:openseo-hetzner" },
+          subject: { sub: row.subject, email: row.email, orgId: PORTAL_ORG, orgRole },
+        });
+        // Do not forward the client credential, browser cookies, or any of
+        // their trust headers. Only OpenSEO receives this minted API identity.
+        const headers = new Headers();
+        for (const name of ["accept", "content-type", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent"]) {
+          if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+        }
+        headers.set("x-everyapp-identity", identity);
+        return await fetchApp(new Request(request, { headers }), seoApp);
+      } finally { mcpActive--; }
+    }
+    const transfer = transferEnabled && app?.appId === OPENSEO_ID &&
+      url.pathname === TRANSFER_PATH && request.method === "POST";
+    if (transfer && (request.headers.has("origin") || request.headers.has("cookie") ||
+        !/^Bearer [A-Za-z0-9_-]{43}$/.test(request.headers.get("authorization") ?? ""))) {
+      return new Response(null, { status: 401 });
+    }
+    if (!transfer && !SAFE.has(request.method) && request.headers.get("origin") !== url.origin) {
       return new Response("Origin nicht erlaubt", { status: 403 });
     }
     if (!provider) return new Response("OIDC ist noch nicht eingerichtet", { status: 503 });
@@ -136,6 +190,25 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     if (url.pathname === "/_ard/callback" && request.method === "GET") return provider.callback(request);
     const session = () => db.session(readCookie(request), host, settings.issuer);
+    if (isPortal && (url.pathname === GOOGLE_CONNECT || url.pathname === GOOGLE_CONNECT + "/callback" ||
+        url.pathname === GOOGLE_ACCOUNTS)) {
+      if (!google) return new Response(null, { status: 404 });
+      const row = await session();
+      if (!row) {
+        return url.pathname === GOOGLE_CONNECT && request.method === "GET"
+          ? provider.login(url.origin, url.pathname + url.search) : new Response(null, { status: 401 });
+      }
+      if (!await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
+      return google.browser(request, row, readCookie(request));
+    }
+    if (isPortal && url.pathname === MCP_SETTINGS) {
+      if (!seoApp || !mcpDb) return new Response(null, { status: 404 });
+      const row = await session();
+      if (!row) return request.method === "GET" ? provider.login(url.origin, MCP_SETTINGS) :
+        new Response(null, { status: 401 });
+      if (!await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
+      return mcpSettings(request, row, mcpDb);
+    }
     if (url.pathname === "/_ard/logout" && request.method === "POST") {
       const row = await session();
       if (row) await db.logout(row);
@@ -158,15 +231,19 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     // Browser sessions only. Do not let a client-supplied bearer select the
     // perimeter's non-cookie CSRF branch.
-    if (request.headers.has("authorization") || (request.headers.has("upgrade") && !upgradeTo)) {
+    if ((!transfer && request.headers.has("authorization")) || (request.headers.has("upgrade") && !upgradeTo)) {
       return new Response(null, { status: 400 });
     }
     if (upgradeTo && (app.appId !== OPENSEO_ID || !url.pathname.startsWith("/agents/"))) {
       return new Response(null, { status: 404 });
     }
-    return handleGatewayRequest(request, {
+    const reportMap = app.appId === OPENSEO_ID && request.method === "GET" && REPORT_MAP.test(url.pathname);
+    const isPublicRoute = transfer || reportMap;
+    const response = await handleGatewayRequest(request, {
       env: {}, issuer, privateKeyPem: key, launcherUrl: issuer,
-      resolveApp: async () => app,
+      resolveApp: async () => isPublicRoute ? { ...app, manifest: {
+        ...app.manifest, public: [{ path: url.pathname, methods: [request.method] }],
+      } } : app,
       fetcherFor: () => ({ fetch: (outgoing) => upgradeTo ? upgradeTo(outgoing, app) : fetchApp(outgoing, app) }),
       thirdParty: {
         startSession: (incoming) => {
@@ -177,6 +254,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       authenticator: {
         sessionCookieNames: ["__Host-ard_session"],
         authenticate: async () => {
+          if (reportMap) return null;
           const row = await session();
           if (!row) return null;
           const orgRole = app.appId === OPENSEO_ID && await db.isOpenSeoAdmin?.(row) ? "admin" : "member";
@@ -185,6 +263,14 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
         hasAppAccess: ({ sub }, { appId }) => db.mayOpen({ issuer: settings.issuer, subject: sub }, appId),
       },
     });
+    if (reportMap && url.pathname.endsWith("/copyright") && response.ok) {
+      // The report sandbox has opaque Origin. This signed-grant route
+      // returns a copyright line, never cookies or user data.
+      const headers = new Headers(response.headers);
+      headers.set("access-control-allow-origin", "*");
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
   };
 }
 
@@ -256,7 +342,8 @@ async function main() {
     throw error;
   });
   const providerValues = providerFile === null ? null : parseProviderSettings(providerFile);
-  const server = serverFor(application({ baseHost, apps, settings, key, db, providerValues }));
+  const server = serverFor(application({ baseHost, apps, settings, key, db, providerValues, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
+    transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1" }));
   server.listen(8080, "0.0.0.0");
   process.on("SIGTERM", () => server.close(async () => { await pool.end(); process.exit(0); }));
 }

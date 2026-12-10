@@ -106,8 +106,30 @@ Autorisierungsheader am vorhandenen TLS-Proxy nicht protokollieren.
 Providerbudgets und auf die Aufgabe beschränkte Konten/Keys vor Freigabe
 einrichten. Gleichzeitige Aufrufe sind begrenzt, es gibt hier aber keine
 persistente Kostenabrechnung oder Tagesquote. Bei Token-Rotation Gateway- und
-App-Datei koordinieren und beide Dienste neu laden. Google-OAuth, Google-Maps-Kacheln,
-Gateway-MCP und der Cloudflare-Transferpfad werden hier nicht portiert.
+App-Datei koordinieren und beide Dienste neu laden. Für Google Workspace zusätzlich `GOOGLE_WORKSPACE_CLIENT_ID`,
+`GOOGLE_WORKSPACE_CLIENT_SECRET` und einen separaten 32-Byte-Hex-Schlüssel
+`GOOGLE_OAUTH_STORAGE_KEY` setzen. Letzteren gemeinsam mit der Datenbank,
+aber nur in der verschlüsselten Betriebssicherung aufbewahren. Austausch
+ohne Migration macht bestehende Grants unlesbar. Google verlangt den
+exakten Callback am Portal `/connect/google-workspace/callback`.
+Google Maps benötigt `GOOGLE_MAPS_API_KEY` mit Map-Tiles-API-Beschränkung.
+OAuth-Code, State, MCP-Token, Maps-Grants und Transfer-Codes nicht in Logs
+speichern, insbesondere Pfad/Query-Logging dieser Routen am TLS-Proxy prüfen.
+
+Der Link **OpenSEO MCP** erstellt ein persönliches, 30 Tage gültiges Token
+für den Bearer-fähigen Client am Portalpfad `/mcp`. Neue Ausgabe oder
+Widerruf invalidiert das alte Token. Ein nicht mehr zugelassenes Konto
+kann sein Token auch vor Fristablauf nicht verwenden. Keine OAuth/DCR-
+Registrierung und kein plattformweiter ToolBus in diesem Port.
+
+`OPENSEO_ENABLE_TRANSFER=1` in der Gateway-Env gibt den exakten POST-Pfad
+für die Übernahme eines passenden Standalone-Datenstands frei. Vorher
+Quell-/Zielschema und Zuordnung im Test prüfen. Die zuletzt durch eine
+authentik-Anmeldung bestätigte Portal-E-Mail wird auch nach Logout für
+den Abgleich gespeichert. Nicht bestätigte oder mehrdeutige Adressen
+werden nicht automatisch zugeordnet. Flag nach Übernahme entfernen.
+Die anonymen, signierten Report-Map-Grants öffnen ausschließlich Karten-
+Kacheln oder deren Copyright, nicht den Report selbst.
 
 SAM-WebSockets sind nur am OpenSEO-App-Host auf `/agents/` erlaubt. Die
 Origin muss exakt der HTTPS-App-Origin entsprechen. Der Gateway prüft Cookie

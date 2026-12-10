@@ -16,10 +16,11 @@ const authCookie = `__Host-ard_session=${sessionToken}`;
 const wsKey = Buffer.alloc(16, 5).toString("base64");
 const providerToken = "d".repeat(64);
 
-async function fixture(t) {
+async function fixture(t, { transferEnabled = false } = {}) {
   const calls = [];
   let allowed = true;
   let admin = false;
+  let mcpCredential;
   const target = http.createServer((req, res) => {
     calls.push(req.headers);
     res.writeHead(200, { "set-cookie": "backend=must-not-pass", "x-tss-serialized": "true", "x-tss-raw": "true" }).end("openseo");
@@ -47,8 +48,14 @@ async function fixture(t) {
     key: privateKey.export({ type: "pkcs8", format: "pem" }),
     provider: { login: () => new Response(null, { status: 303 }) },
     providerValues: { token: providerToken, DATAFORSEO_API_KEY: "fixture:secret" },
+    transferEnabled,
+    mcpDb: {
+      issue: async (row, token) => { mcpCredential = { row, token }; },
+      revoke: async () => { mcpCredential = undefined; },
+      find: async (_issuer, token) => token === mcpCredential?.token ? mcpCredential.row : null,
+    },
     db: {
-      session: (token, hostname) => hostname === appHost && token === sessionToken ?
+      session: (token, hostname) => [appHost, host].includes(hostname) && token === sessionToken ?
         { subject: "person", issuer, email: "person@example.test" } : null,
       mayOpen: ({ subject }, id) => allowed && id === "openseo" && subject === "person",
       isOpenSeoAdmin: () => admin,
@@ -144,4 +151,51 @@ test("server shutdown closes a live upgraded SAM socket", async (t) => {
   const closed = once(client, "close");
   f.server.close();
   await closed;
+});
+
+test("OpenSEO MCP exchanges only a per-user portal token for an API-scoped identity", async (t) => {
+  const f = await fixture(t);
+  const headers = { origin: "https://" + host, cookie: authCookie };
+  const settings = "/_ard/openseo-mcp";
+  assert.equal((await request(f.port, host, settings, { method: "POST", headers: { ...headers, origin: "https://other.example.test" } })).status, 403);
+  const issue = await request(f.port, host, settings, { method: "POST", headers });
+  const [, token] = /<pre>(ardmcp_[A-Za-z0-9_-]{43})<\/pre>/.exec(await issue.text());
+  const authenticate = { authorization: `Bearer ${token}`, "mcp-protocol-version": "2025-11-25" };
+  assert.equal((await request(f.port, host, "/mcp", { headers: { ...authenticate, cookie: authCookie } })).status, 401);
+  assert.equal((await request(f.port, appHost, "/x", { headers: authenticate })).status, 400);
+  const result = await request(f.port, host, "/mcp", { headers: authenticate });
+  assert.equal(await result.text(), "openseo");
+  assert.equal(f.calls[0].authorization, undefined);
+  assert.equal(f.calls[0]["mcp-protocol-version"], "2025-11-25");
+  const user = await claims(f.calls[0]);
+  assert.equal(user.sub, "person");
+  assert.equal(user.chan, "api");
+  assert.deepEqual(user.scopes, ["mcp"]);
+  await (await request(f.port, host, settings + "?revoke=1", { method: "POST", headers })).text();
+  assert.equal((await request(f.port, host, "/mcp", { headers: authenticate })).status, 401);
+});
+
+test("only the exact opt-in transfer route forwards a transfer code with a public marker", async (t) => {
+  const f = await fixture(t, { transferEnabled: true });
+  const path = "/api/every-app-transfer";
+  const authorization = "Bearer " + "z".repeat(43);
+  assert.equal((await request(f.port, appHost, path, { method: "POST" })).status, 401);
+  const reply = await request(f.port, appHost, path, { method: "POST", headers: { authorization } });
+  assert.equal(await reply.text(), "openseo");
+  assert.equal(f.calls[0].authorization, authorization);
+  assert.equal((await jwtVerify(f.calls[0]["x-everyapp-public"], publicKey, {
+    issuer: "https://" + host, audience: "every-ard-openseo", algorithms: ["RS256"],
+  })).payload.typ, "public");
+  assert.equal((await request(f.port, appHost, path + "/elsewhere", { method: "POST", headers: { authorization } })).status, 403);
+});
+
+test("a sandbox map copyright request receives a public marker but no identity cookie", async (t) => {
+  const f = await fixture(t);
+  const result = await request(f.port, appHost, "/report-map/1~2~abcdef/copyright",
+    { headers: { origin: "null", cookie: authCookie } });
+  assert.equal(await result.text(), "openseo");
+  assert.equal(result.headers.get("access-control-allow-origin"), "*");
+  assert.equal(f.calls[0].cookie, undefined);
+  assert.equal(f.calls[0]["x-everyapp-identity"], undefined);
+  assert(f.calls[0]["x-everyapp-public"]);
 });
