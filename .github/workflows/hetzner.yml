@@ -1,0 +1,88 @@
+name: Hetzner port
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/hetzner/**'
+      - 'packages/perimeter/src/**'
+      - 'packages/sdk/src/**'
+      - 'packages/toolbus/src/**'
+      - '.github/workflows/hetzner.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hetzner-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-bookworm@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - '5432'
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 15
+    defaults:
+      run:
+        working-directory: deploy/hetzner
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm test
+        env:
+          ARD_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+        env:
+          ARD_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+      - run: for file in ops/*.sh authentik/*.sh; do bash -n "$file" || exit; done
+      - run: bash test/backup-scheduled.test.sh
+      - run: docker build --file Containerfile ../..
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jpigla/every-app'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          IMAGE: ghcr.io/jpigla/every-app-hetzner
+        run: |
+          docker build --file deploy/hetzner/Containerfile \
+            --label "org.opencontainers.image.source=https://github.com/jpigla/every-app" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:main" .
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:main"
+          release_digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{.Manifest.Digest}}')"
+          main_digest="$(docker buildx imagetools inspect "$IMAGE:main" --format '{{.Manifest.Digest}}')"
+          [[ "$release_digest" =~ ^sha256:[a-f0-9]{64}$ && "$release_digest" == "$main_digest" ]]
+          printf '### Verified Hetzner image\n\n- Commit: `%s`\n- Image: `%s@%s`\n' \
+            "$GITHUB_SHA" "$IMAGE" "$release_digest" >> "$GITHUB_STEP_SUMMARY"

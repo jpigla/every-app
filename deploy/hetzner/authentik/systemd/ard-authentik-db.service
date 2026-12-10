@@ -1,0 +1,15 @@
+[Unit]
+Description=ARD authentik (db)
+
+[Service]
+WorkingDirectory=/srv/apps/ard-authentik
+ExecStart=/srv/apps/ard-authentik/ops/start.sh db
+ExecStartPost=/srv/apps/ard-authentik/ops/wait-db.sh
+TimeoutStartSec=90
+ExecStop=/usr/bin/podman stop --ignore --time 20 ard-authentik-db
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=ARD SEO-Toolbox PostgreSQL
+
+[Service]
+WorkingDirectory=/srv/apps/ard-toolbox
+ExecStart=/usr/bin/podman run --rm --replace --pull=never --name ard-toolbox-db --userns=keep-id:uid=999,gid=999 --user 999:999 --network ard-toolbox-db:ip=10.89.0.10 --env POSTGRES_PASSWORD_FILE=/run/secrets/admin-password --env POSTGRES_HOST_AUTH_METHOD=scram-sha-256 --secret ard-toolbox-db-admin,target=/run/secrets/admin-password,mode=0444 --secret ard-toolbox-db-portal,target=/run/secrets/portal-password,mode=0444 --volume /srv/apps/ard-toolbox/data/postgres:/var/lib/postgresql/data --volume /srv/apps/ard-toolbox/src/deploy/hetzner/ops/postgres-init.sh:/docker-entrypoint-initdb.d/10-portal.sh:ro docker.io/library/postgres:17-bookworm@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
+ExecStartPost=/srv/apps/ard-toolbox/src/deploy/hetzner/ops/wait-db.sh
+ExecStop=/usr/bin/podman stop --ignore --time 20 ard-toolbox-db
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

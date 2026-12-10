@@ -1,0 +1,24 @@
+{
+  "name": "everyapp-hetzner",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "esbuild": "0.28.2",
+    "jose": "6.2.12",
+    "openid-client": "6.9.1",
+    "pg": "8.23.1",
+    "ws": "8.23.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

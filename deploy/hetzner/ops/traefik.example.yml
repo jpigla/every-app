@@ -1,0 +1,19 @@
+# Use the existing file provider. Replace the TEST-NET address with the
+# Docker bridge gateway and use its configured ACME resolver.
+http:
+  routers:
+    ard-toolbox-portal:
+      entryPoints: [websecure]
+      rule: 'Host(`ard.jpigla.de`) && !Path(`/etc`) && !PathPrefix(`/etc/`)'
+      priority: 1
+      service: ard-toolbox-relay
+      observability:
+        accessLogs: false
+      tls:
+        certResolver: le
+  services:
+    ard-toolbox-relay:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://192.0.2.10:18443"

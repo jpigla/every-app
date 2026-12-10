@@ -1,0 +1,7 @@
+[Unit]
+Description=Encrypted ARD authentik backup
+After=ard-authentik-db.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/apps/ard-toolbox/src/deploy/hetzner/ops/backup-scheduled.sh run ard-authentik

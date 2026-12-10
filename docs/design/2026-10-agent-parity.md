@@ -404,3 +404,15 @@ New rows in `docs/threat-model-invariants.md` (B5 and B7):
   guards as SQL conditions (never the last owner; an admin's role is
   changed only to the roles the UI hands out; a deactivation revokes
   sessions, tokens and connections).
+
+## Hetzner port
+
+The ARD port has an intentionally separate runtime and PostgreSQL operator lane. Its full [capability inventory](../../deploy/hetzner/CAPABILITIES.md) records where this port has not reached the upstream parity contract.
+
+| Hetzner UI action | CLI / MCP | Authority and remaining gap |
+| --- | --- | --- |
+| List personal tokens | Not ported | The OIDC session sees only the caller's records and no token value. The app-scoped PATs used on the Hetzner MCP surface cannot reach workspace/account management. |
+| Create a personal token | None by design | Only the person's OIDC session may issue an app-bound credential. The secret is returned once. |
+| Revoke a personal token | Not ported | The OIDC session can revoke only its own records. The SSH operator can disable the member and end all their sessions and PATs. |
+| List and revoke own MCP connections | Not ported for the app-scoped Hetzner client; the holder can revoke its own token at the OAuth revocation endpoint | Only the person's OIDC session can see or revoke other connections belonging to that same person. The app-scoped credential is not an account credential. |
+| Approve a registered MCP client | None by design | The consent page is the human's security decision. Client registration remains operator configuration. |

@@ -1,0 +1,15 @@
+[Unit]
+Description=ARD SEO-Toolbox EveryApp perimeter
+Requires=ard-toolbox-db.service
+After=ard-toolbox-db.service
+
+[Service]
+WorkingDirectory=/srv/apps/ard-toolbox
+ExecStart=/srv/apps/ard-toolbox/src/deploy/hetzner/ops/start-gateway.sh
+ExecStop=/usr/bin/podman stop --ignore --time 15 ard-toolbox
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
