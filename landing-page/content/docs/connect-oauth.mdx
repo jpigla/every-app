@@ -1,0 +1,66 @@
+---
+title: Connect accounts
+description: Let your apps use people's GitHub, Google, Notion or other accounts.
+---
+
+Your apps can work with a person's GitHub repositories, Google Search Console or Notion pages. You add the provider once. Each person connects their account once, to EveryApp, and then allows each app that needs it. Apps never see the tokens.
+
+## Add a provider
+
+An owner or admin does this once per provider. To skip registering an OAuth app, turn on [Composio](/docs/composio) instead: people use the accounts in their own Composio, and requests to those accounts pass through Composio.
+
+1. Open **Manage workspace** → **Providers** → **Add OAuth provider**.
+2. Pick the provider, or **Custom** for one that isn't listed.
+3. Copy the **redirect URI** the dialog shows, like `https://apps.yourcompany.com/connect/github-oauth/callback`.
+4. At the provider, create an OAuth app with that redirect URI. For GitHub: **Settings → Developer settings → OAuth Apps → New OAuth App** (an OAuth App, not a GitHub App).
+5. Paste the client id and client secret into the dialog and select **Add**.
+
+Or from a terminal. It prints the redirect URI, then asks for the client id and secret:
+
+```bash
+everyapp provider add github-oauth
+```
+
+Steps for each provider's console: [GitHub](/docs/providers/github#connect-accounts), [Google](/docs/providers/google#connect-accounts), [Microsoft 365](/docs/providers/microsoft#connect-accounts), [Slack](/docs/providers/slack#connect-accounts), and [the rest](/docs/providers).
+
+To change the secret later, select the provider's **⋯** → **Replace client**.
+
+## Connect your account
+
+You connect a provider once, from inside an app:
+
+1. Open the app and select its **Connect GitHub** button (or the provider's name).
+2. The provider lists the scopes of every app in your workspace that uses it. Allow them.
+3. You're back in the app, and that app can use your account.
+
+## Allow another app
+
+Another app that needs the same provider asks to use the account you connected. You don't go back to the provider.
+
+1. Open the app and select its Connect button.
+2. EveryApp asks, for example, **Allow OpenSEO to use your Google account?** It lists the scopes the app asks for. Select **Allow**.
+3. You're back in the app.
+
+An app you haven't allowed can't use your account. An app you allowed can use it whenever it needs to, including for work that runs while you're away, like a nightly sync.
+
+An app that needs one of your accounts doesn't open until you've connected it and allowed the app. Opening it shows a dialog with a **Connect**, **Allow** or **Reconnect** button for each account it needs, and brings you back to the app afterwards.
+
+If a connection stops working, or an app you allowed starts needing a permission you were never asked for, **Your connections** → **Accounts** marks the connection **Needs reconnect** and the app may show **Reconnect** too. Select **Reconnect** in either place once, and every app you allowed gets what it needs.
+
+You can grant less than an app asks for, where the provider lets you choose. The connection still shows as connected, and its **Access** says how much you granted, such as "10 of 18 granted". Select the row to see what you left out. Anything that needs a permission you left out won't work; the rest does. To grant more later, select **Reconnect** in the row's menu.
+
+## What allowing an app means
+
+- **Allow is a yes or no, not a limit on scopes.** An app you allowed can use every scope your connection holds, not only the scopes it lists. The page where you select **Allow** shows the scopes the app lists, and **Your connections** → **Accounts** shows every scope your connection holds.
+- **The provider's screen lists every app's scopes.** You approve them all when you connect, including for apps you never open.
+- **One account per provider.** Connecting a different account replaces the first one, and your other apps ask you to allow them again.
+
+Each app lists the provider's own scopes in its `everyapp.config.ts`. If the provider hands back a token with more scopes than your workspace's apps list, the Gateway refuses it and drops it.
+
+## Disconnect
+
+Open **Your connections** in the sidebar, then **Accounts**. It lists each connection once, with the apps allowed to use it. Open a connection's menu and select **Disconnect**, and every app stops using it at once. To stop one app, remove it from the connection's apps. The connection stays for the others. An owner or admin can do both for anyone's connection in **Manage workspace** → **Providers**.
+
+Removing a person from the workspace removes their connections. Removing a provider removes every connection to it. Losing access to an app, or deleting the app, removes only that app's access. The connection stays for the person's other apps.
+
+For the full reference, see [OAuth providers](/docs/agent/providers#oauth-providers-upload-a-client-the-gateway-runs-the-flow).

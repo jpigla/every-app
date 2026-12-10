@@ -1,0 +1,33 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Coverage directory used by tools like istanbul
+coverage
+*.lcov
+
+# nyc test coverage
+.nyc_output
+
+# Dependency directories
+node_modules/
+jspm_packages/
+
+*.tsbuildinfo
+dist
+
+# The starter template, packed in from ../../starter at build (scripts/bundle-starter.mjs).
+/starter
+
+# The agent docs, copied in from ../../landing-page/content/agent at build (scripts/bundle-docs.mjs).
+/docs

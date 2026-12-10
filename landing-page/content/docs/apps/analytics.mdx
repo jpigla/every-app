@@ -1,0 +1,41 @@
+---
+title: OpenAnalytics
+description: Web analytics without cookies.
+metaTitle: "OpenAnalytics: cookieless Google Analytics alternative"
+metaDescription: "Open source web analytics on your own Cloudflare account: pages, referrers, campaigns, funnels and goals from a 3 KB tag. No cookies, no stored IPs."
+---
+
+> **Web analytics without cookies.**
+>
+> Add a 3 KB tag to a site and see its pages, referrers, campaigns, funnels and goals, with a live view. It stores no IP addresses; Cloudflare resolves location at the edge.
+
+You get dashboards for pages, referrers, campaigns, sessions, funnels, goals, retention and devices, plus a live view, read-only share links, and scheduled or threshold email reports. Bots are filtered out.
+
+## Install
+
+```bash
+everyapp install https://github.com/every-app/open-analytics
+```
+
+It needs no keys. Email reports need your Gateway to [send email](/docs/people#send-email); without it, reports stay in the app.
+
+Run the install command again to update.
+
+## Add it to your site
+
+Open `https://analytics.<your gateway domain>`, create a site, and paste its snippet into your website:
+
+```html
+<script
+  defer
+  src="https://analytics.example.com/script.js?siteId=YOUR_SITE_ID"
+></script>
+```
+
+The tracker, the collector and share links work without sign-in. Everything else needs a member of your workspace, and every member can open the dashboards.
+
+## Use it from your agent
+
+[Connect your agent](/docs/connect-ai) to your Gateway, then ask things like "Which referrers grew this week?" or "Add a site for example.com."
+
+Code: [github.com/every-app/open-analytics](https://github.com/every-app/open-analytics)

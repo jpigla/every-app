@@ -1,0 +1,151 @@
+# Scribe: the meeting-notes feature and its backend
+
+Scribe is the desktop app's first feature: it reminds you when a meeting starts, records it (system audio plus the microphone), transcribes it live, and its backend turns the transcript into notes with a template you pick. This page is the part of Scribe's spec (from every-app/open-scribe's `docs/SPEC.md`, written when Scribe was called Talk) that the desktop app depends on. The backend's data model, web app, folders, templates and sharing are documented in its own repository.
+
+## Architecture
+
+```
+Google Calendar ──(held token)──┐
+OpenAI (Realtime, chat) ──(key)─┤
+                                ▼
+                     ┌────────────────────┐
+                     │  Every App Gateway  │  sign-in, identity, keys, OAuth
+                     └─────────┬──────────┘
+                               │ identity JWT / brokered calls
+                     ┌─────────▼──────────┐
+                     │  Scribe backend     │  meetings, transcripts, notes, sharing,
+                     │  (Worker + D1)      │  /api/v1 for the desktop app, update feed
+                     │  app id: scribe     │
+                     └─────────▲──────────┘
+       HTTPS, bearer token     │                    ▲  WebSocket, ephemeral key
+      ┌────────────────────────┴───────────────┐    │
+      │ Every App.app (Electron, apps/desktop)  │    │
+      │  renderer: window, notepad, transcript  │    │
+      │  main: sign-in, tray, reminders, updates│    │
+      │        │ JSON lines over stdio          │    │
+      │  everyapp-helper (Swift, mac/): mic +   │────┘ audio straight to OpenAI
+      │  system audio, Realtime, segments, call │
+      │  detection                              │
+      └─────────────────────────────────────────┘
+```
+
+- **The Scribe backend** is an Every App app (app id `scribe`, which was `talk`; TanStack Start on a Worker, D1) in every-app/open-scribe's `web/`. It holds all data and every key-bearing call. It serves the browser and `/api/v1`, which the desktop app calls, plus (for now) the private update feed. The desktop names the app id it calls in one place, `src/shared/features.ts`, and that is still `talk`.
+- **The desktop app** owns sign-in (tokens encrypted with safeStorage), the tray, calendar reminders, call prompts and updates. It never holds an API key.
+- **`everyapp-helper`** (`mac/`) is a headless Swift process inside the app (`Contents/MacOS/everyapp-helper`), driven over stdin/stdout (`desktop-plan.md`, "Helper protocol (v1)"). It captures the mic and system audio, streams them to OpenAI with a short-lived key the backend mints, posts transcript segments to the backend, and watches which apps use the mic to detect calls. TCC charges its capture to the app.
+- Audio is never stored. It goes to OpenAI for transcription (or, in the fallback, through the backend to OpenAI), unless the person points the app at their own server ("Your own transcription server" below): then it goes only there.
+
+## Signing in: Sign in with Every App
+
+The person types Scribe's **app URL**, the one they use in the browser (`https://talk.<base>`). The app signs in through the Gateway as an OAuth public client and gets a token bound to that one app. The platform's side is [native sign-in](../../../landing-page/content/agent/native.md).
+
+1. **Discover from the app.** `GET {origin}/.well-known/oauth-protected-resource` names the Gateway (`resource` = the origin, `authorization_servers[0]`). Then `GET {gateway}/.well-known/oauth-authorization-server` gives the authorize, token, revocation and registration endpoints.
+2. **Register once per install** as a public client: `token_endpoint_auth_method: "none"`, `redirect_uris: ["http://127.0.0.1/callback"]` (loopback, any port), `client_name: "Every App"`.
+3. **Authorize** in the system browser with `code_challenge` (S256), a one-use `state` and `resource={origin}`. No `scope`: the binding is by resource.
+4. **Exchange** at the token endpoint with the verifier and the same `resource`: an access token good for an hour and a refresh token (30 days sliding, rotated on use).
+5. **Call** `https://talk.<base>/api/v1/...` with `Authorization: Bearer <access token>`. The member who consented is the caller (`chan: "api"`, `act.sub: "oauth:<id>"`). Refresh before expiry or on a 401; `invalid_grant` means sign in again.
+6. **Sign out** revokes the refresh token.
+
+The backend lists `/api/v1/**` as a bearer route (`public: [{ path: "/api/v1/**", bearer: true }]`), so behind Cloudflare Access the calls aren't sent to Access's login page.
+
+**Fallback:** a personal access token (Manage workspace → Tokens → New token, bound to the app), pasted into the sign-in screen and sent as `Authorization: Bearer epat_…`. In `everyapp dev`'s stub mode any bearer is the dev user.
+
+## The API the desktop calls
+
+The window and the helper call only `/api/v1` (no server functions). The contract is the backend's `web/src/api/contract.ts`; `src/shared/contract.ts` here is a types-only copy, and `src/main/api/routes.ts` lists the routes the window may call. Every route answers JSON with `cache-control: no-store`; errors are `{ error, message? }`, and a row the caller may not see is 404.
+
+| Route | Does |
+| --- | --- |
+| `GET /api/v1/me` | `{ user: { id, email, orgName }, google: { connected, connectUrl } }` |
+| `GET /api/v1/calendar/upcoming?hours=24` | `{ events: [{ id, title, start, end, attendees, conferenceUrl, location }], connected }`; 409 with `connectUrl` when Google isn't connected |
+| `GET/PATCH /api/v1/settings` | the default template |
+| `GET/POST /api/v1/meetings`, `GET/PATCH/DELETE /api/v1/meetings/:id` | meetings (list newest first with `folderId`, `shared`, `mine`, `q`, `cursor`, `limit`) |
+| `GET /api/v1/search?q&limit&cursor` | full-text search over titles, notes, transcripts and your own jottings |
+| `PUT /api/v1/meetings/:id/jottings`, `PUT …/notes` | the notepad (last write wins by `updatedAt`) and edited notes |
+| `POST /api/v1/meetings/:id/transcription-token` | `{ value, expiresAt, model, sampleRate }`: an ephemeral OpenAI Realtime key |
+| `POST /api/v1/meetings/:id/audio-chunk` | the fallback: a ≤ 30 s WAV, transcribed by the backend, audio dropped |
+| `POST /api/v1/meetings/:id/segments` | transcript segments, at most 500 per post; a `seq` already stored is skipped |
+| `POST /api/v1/meetings/:id/finish` | stop; the backend writes the notes in the background |
+| `POST/DELETE /api/v1/meetings/:id/share…` | public links |
+| folders, templates | `GET/POST /api/v1/folders`, `PATCH/DELETE …/:id`, `PUT/DELETE …/:id/meetings/:meetingId`; `GET/POST /api/v1/templates`, `GET/PATCH/DELETE …/:id`, `POST …/:id/duplicate` |
+
+## Meeting reminders and links
+
+1. Every 5 minutes, and on wake, the app asks `/api/v1/calendar/upcoming`. Not connected → it shows "Connect Google Calendar", which opens `connectUrl` in the browser. That link ends on Scribe's `/mac/calendar-connected`, which opens `everyapp://scribe`; the window reads the calendar again whenever it comes back to the front.
+2. The lead time (default one minute) before each event that has other attendees or a call link, it notifies: **Join & take notes** (when there's a link) and **Take notes**.
+3. A meeting that started without notes gets one nudge in its first minutes. A meeting Scribe is already taking notes for gets neither.
+4. `everyapp://scribe/record` (from the Scribe web app) takes notes now; `everyapp://scribe/record?event=<id>&title=…&start=…[&join=1]` takes notes for that event. Any web page can open such a link, so the app starts at once only for an event in its own calendar list, and asks first otherwise. (The web app still opens `talk://record`; it has to move to the new link.)
+
+## While it records
+
+One indicator at a time, plus the menu bar icon (which shows recording state as always):
+
+- **The recorder bar**, at the bottom of the main window on every page (Home, another meeting, Templates, Settings): the timer, the microphone and call-audio levels, **Transcript** and **Stop**. On the recording meeting's own page, Transcript opens the live transcript beside the notes. On any other page the bar also names the meeting; clicking it anywhere but its buttons goes back to that meeting, and Transcript goes there with the transcript open. Nothing about the recording is in the sidebar.
+- **The floating recorder** (the pill in the corner of the screen; Settings, "Show the floating recorder while recording") shows only while the main window is not in front: another app is frontmost, or the window is minimised, hidden, closed or on another Space. Bring the window to the front and the pill hides at once; leave it and the pill is back a quarter of a second later (so a sheet or a quick ⌘-Tab doesn't blink it). The pill never takes focus itself, so using it doesn't count as leaving the window.
+
+The rule is `mainWindowInFront` and `shouldShowPill` in `src/main/pill.ts` (pure; `test/pill.test.ts`): recording (`starting`, `recording` or `stopping`), the setting on, and the main window not both on screen and focused. The bar is `RecorderBar` in `ui/src/screens/recording.tsx`, drawn by the meeting's page for its own recording and by `AppFrame` everywhere else.
+
+## A recording left running
+
+A recording goes on until someone stops it, so a forgotten one would record whatever comes after the meeting. Scribe asks **Still recording?** when a recording looks forgotten, and stops it when nobody answers. Setting: "Stop a recording I forgot" (`autoStop`), on by default.
+
+It asks when:
+
+| Sign | Asks after |
+| --- | --- |
+| The other side (system audio) was heard earlier and has gone quiet | 5 minutes of quiet |
+| The call app (Zoom, Meet in a browser, …) let go of the microphone, and the other side is quiet | 2 minutes of quiet |
+| The calendar meeting's end time passed 5 minutes ago, and the other side is quiet | 2 minutes of quiet |
+| Nobody on either side has said anything (no transcript line) | 10 minutes |
+
+- The question is a notification with **Keep recording** and **Stop now**; clicking the notification itself keeps recording. With notifications off for Every App it is a dialog instead.
+- No answer in 3 minutes: the recording stops the way Stop does (the transcript is saved and the notes are written), with a notification saying so. Nothing is discarded.
+- **Keep recording** means no question for 30 minutes, then 60, then 120 at most.
+- The question goes away by itself when the meeting plainly goes on: the other side makes sound again, a call app takes the microphone, or the calendar meeting is extended.
+- While a call app Every App knows holds the microphone, it never asks: you presenting to a muted room, or a break in a workshop, is still a call. This needs "Ask to record calls" on; without it (or in an app Every App doesn't know) only the quiet and calendar rules apply.
+- "Sound from the other side" is 3 seconds with sound out of 10, so a message ding doesn't count as a meeting. Music or a video playing after the meeting does count, so such a recording is caught only by the 10-minute rule once the room is silent.
+- A meeting in the room with no call has no other side: only the calendar end and the 10-minute rule apply to it.
+- While transcription is reconnecting, "nobody has spoken" can't be told and isn't counted. If the system audio tap failed, the quiet rules are off.
+
+The rules are `StillRecordingWatch` in `src/main/stillRecording.ts` (pure, the time is passed in; `test/stillRecording.test.ts`). To try it without waiting, a dev build takes `EVERYAPP_DESKTOP_STILL_RECORDING_SPEEDUP=10` (every wait ten times shorter), and the fake helper takes `FAKE_HELPER_QUIET_AFTER_MS=20000` (the other side goes quiet 20 seconds in).
+
+## Live transcription
+
+1. On start, the app asks the backend for a transcription token; the backend mints an ephemeral OpenAI Realtime key through the Gateway (`gpt-live-transcribe`, PCM 24 kHz, two hours).
+2. The helper opens `wss://api.openai.com/v1/realtime?intent=transcription` with that key. Client-side voice detection commits a turn after 600 ms of silence or at 30 s.
+3. Two sessions: the microphone (speaker `me`) and system audio (speaker `them`).
+4. Segments are posted every ten seconds and on stop. Past 2 hours the helper asks for a new key and reconnects.
+5. Finish: the backend writes the notes from the jottings, the transcript and the template.
+
+**Fallback:** when the token route answers `ai_route_not_allowed`, the helper sends 30-second WAV chunks to `/audio-chunk` instead. Near-live, no key on the Mac.
+
+## Your own transcription server
+
+Settings → Transcription → **Use my own transcription server** sends meeting audio to an OpenAI-compatible server the person runs (a Whisper server on the Mac, on the local network, or anywhere over https) instead of to OpenAI. Off by default.
+
+| Field | Holds |
+| --- | --- |
+| Server address | the base URL, usually ending in `/v1`, e.g. `http://localhost:50060/v1`. https to anywhere; plain http only to this Mac or the local network (localhost, `*.local`, private and Tailscale IPv4 ranges) |
+| Model | the model name the server expects, sent as `model` |
+| API key | optional; sent as `Authorization: Bearer` only when set. Kept encrypted with the sign-in (`signin.bin`, safeStorage, its key in the Keychain), never in `settings.json`, and never sent back to the window |
+| Test | the helper posts one second of silence to the server, exactly as a recording would, and says how long the answer took or why there was none |
+
+What happens in a recording:
+
+1. The helper checks the server first. If it refuses the request (a bad key, a wrong address or model) or nothing is listening, the recording doesn't start and says why. A server that is only slow (a model still loading) is let through.
+2. No Realtime key is asked for. Each side's audio is cut as the fallback cuts it (up to 30 s, at a turn's end once 20 s have gathered, silence dropped) and each chunk is posted as a 16 kHz WAV to `<address>/audio/transcriptions` with `file`, `model`, `response_format=json` and `language`. Redirects aren't followed.
+3. The text that comes back is posted to `/segments` like any live turn (through the echo check), and `/finish` writes the notes. So the transcript arrives every 20 to 30 seconds, and there's no word-by-word preview.
+4. If the server stops answering mid-meeting, the audio waits in memory (about 5 minutes of speech per side) and the same chunk is retried until it answers; the meeting page, and the recording bar on every other page, say "Your transcription server isn't answering. Audio is kept for up to 5 minutes." (the floating recorder says it too) Past that, the oldest waiting audio is dropped, with a warning. On stop, audio the server still won't take after two more tries is given up, and the stop says how much.
+
+**The audio never goes anywhere else.** With the setting on there is no fallback to OpenAI or to the backend's `/audio-chunk`: not when the server is down, and not when the setting is incomplete (the recording then refuses to start). **The transcript text still goes to Scribe's backend, and the backend's AI model (OpenAI, through the Gateway) writes the notes from it.** Settings says so under the switch.
+
+Servers known to serve this endpoint: WhisperKit's local server (`argmax-cli serve`, `/v1/audio/transcriptions`) and speaches (`/v1/audio/transcriptions`). whisper.cpp's `whisper-server` serves `/inference` unless started with `--inference-path`. Ollama and LM Studio don't transcribe.
+
+## Permissions (macOS)
+
+| Permission | Why | How |
+| --- | --- | --- |
+| Microphone | your voice | `NSMicrophoneUsageDescription` ("Scribe transcribes your side of a meeting…") |
+| System Audio Recording Only | the other side of the call | a Core Audio process tap, `NSAudioCaptureUsageDescription`; no Screen Recording prompt |
+| Notifications | reminders | asked from Settings and onboarding |
+
+The app must be a signed `.app` at a stable path with a stable identity (ad hoc signing loses TCC grants every rebuild), with the hardened runtime and `com.apple.security.device.audio-input`. macOS 15 or later.

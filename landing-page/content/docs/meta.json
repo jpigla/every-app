@@ -1,0 +1,29 @@
+{
+  "title": "Docs",
+  "pages": [
+    "---Get started---",
+    "index",
+    "quickstart",
+    "apps",
+    "create-an-app",
+    "people",
+    "connect-ai",
+    "---Reference---",
+    "how-it-works",
+    "update",
+    "sign-in",
+    "access",
+    "native-sign-in",
+    "ai",
+    "providers",
+    "connect-oauth",
+    "composio",
+    "usage",
+    "telemetry",
+    "events",
+    "resources",
+    "commands",
+    "troubleshooting",
+    "external:[For coding agents](/docs/agent)"
+  ]
+}
