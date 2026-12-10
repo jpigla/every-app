@@ -1,0 +1,6 @@
+[Unit]
+Description=Check encrypted ard-authentik backup integrity and freshness
+
+[Service]
+Type=oneshot
+ExecStart=/srv/apps/ard-toolbox/src/deploy/hetzner/ops/backup-scheduled.sh check ard-authentik

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check encrypted ard-toolbox backup every six hours
+
+[Timer]
+OnCalendar=*-*-* 03,09,15,21:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

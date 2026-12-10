@@ -15,5 +15,6 @@ podman exec ard-authentik-db pg_dump -U authentik -Fc authentik |
 tar -cf - config data/authentik |
   age -R "$recipient_file" -o "$stage/site-files.tar.age"
 podman inspect ard-authentik-server --format '{{.Image}}' > "$stage/authentik-image-id"
+(cd "$stage" && sha256sum -- authentik.dump.age site-files.tar.age authentik-image-id > SHA256SUMS)
 mv -- "$stage" "$final"
 printf '%s\n' "$final"

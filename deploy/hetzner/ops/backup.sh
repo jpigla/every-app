@@ -11,5 +11,6 @@ final="backups/${stage##*/.stage-}"
 podman exec ard-toolbox-db pg_dump -U postgres -Fc portal | age -R "$recipient_file" -o "$stage/portal.dump.age"
 tar -cf - config | age -R "$recipient_file" -o "$stage/config.tar.age"
 podman image inspect localhost/ard-toolbox:active --format '{{.Id}}' > "$stage/gateway-image-id"
+(cd "$stage" && sha256sum -- portal.dump.age config.tar.age gateway-image-id > SHA256SUMS)
 mv -- "$stage" "$final"
 printf '%s\n' "$final"
