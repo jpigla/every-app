@@ -9,6 +9,17 @@ http:
       service: ard-toolbox-relay
       observability:
         accessLogs: false
+        tracing: false
+      tls:
+        certResolver: le
+    ard-toolbox-openseo:
+      entryPoints: [websecure]
+      rule: 'Host(`openseo.ard.jpigla.de`)'
+      service: ard-toolbox-relay
+      observability:
+        # Capability tokens are URI path segments.
+        accessLogs: false
+        tracing: false
       tls:
         certResolver: le
   services:

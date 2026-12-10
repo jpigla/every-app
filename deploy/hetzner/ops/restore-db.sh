@@ -7,5 +7,6 @@ set -euo pipefail
 podman exec ard-toolbox-db createdb -U postgres -O portal "$3"
 age -d -i "$2" "$1" | podman exec -i ard-toolbox-db pg_restore -U postgres \
   --role=portal --no-owner --no-acl --exit-on-error --single-transaction -d "$3"
-podman exec ard-toolbox-db psql -U postgres -d "$3" -v ON_ERROR_STOP=1 \
-  -c 'TRUNCATE sessions, login_attempts'
+# Feed SQL verbatim. Keep sanitization atomic on both older and current dumps.
+podman exec -i ard-toolbox-db psql -U postgres -d "$3" -v ON_ERROR_STOP=1 -f - \
+  < "$(dirname "$0")/sanitize-restored.sql"

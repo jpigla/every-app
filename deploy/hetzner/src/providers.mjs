@@ -94,7 +94,7 @@ async function boundedBody(request) {
   finally { clearTimeout(deadline); }
 }
 
-export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, audience, mayOpen, google, listTransferMembers, fetchUpstream = fetch }) {
+export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, audience, mayOpen, google, listTransferMembers, canPublishEmbed, fetchUpstream = fetch }) {
   // Bound demand on paid providers while streaming without buffering responses.
   let active = 0;
   let receiving = 0;
@@ -108,6 +108,14 @@ export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, 
     const path = url.pathname.slice(PROVIDER_PREFIX.length);
     const identity = request.headers.get(IDENTITY_HEADER);
     const namedUser = request.headers.get(USER_HEADER);
+    if (request.method === "GET" && !url.search && path === "/api/integrations/embeds/creator") {
+      if (!canPublishEmbed || identity || !namedUser || namedUser.length > 255 ||
+          /[\x00-\x1f]/.test(namedUser) || request.headers.has(ORG_HEADER)) {
+        return refusal(403, "invalid_attribution");
+      }
+      return Response.json({ allowed: await canPublishEmbed(namedUser) },
+        { headers: { "cache-control": "no-store" } });
+    }
     const googlePath = path === "/api/integrations/google-workspace" ||
       path.startsWith("/api/integrations/google-workspace/");
     if (request.headers.has(ORG_HEADER) || (request.headers.has(USER_HEADER) &&
@@ -123,7 +131,8 @@ export function createProviderProxy({ values, issuer, memberIssuer, publicKeys, 
         return refusal(401, "invalid_identity");
       }
       if (user.orgId !== PORTAL_ORG ||
-          !(user.channel === "web" || (user.channel === "api" && user.scopes.includes("mcp")))) {
+          !(user.channel === "web" || (user.channel === "api" && user.scopes.includes("mcp")) ||
+            (user.channel === "mcp" && user.scopes.includes("mcp:read")))) {
         return refusal(403, "no_app_access");
       }
       subject = user.id;

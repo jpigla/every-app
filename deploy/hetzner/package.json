@@ -10,6 +10,7 @@
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
     "esbuild": "0.28.2",
     "jose": "6.2.12",
     "openid-client": "6.9.1",

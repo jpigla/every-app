@@ -77,7 +77,8 @@ test("MCP OAuth discovery, SSO consent, PKCE, read scope and revocation", { skip
   const denied = await call(auth, formPost({ accept: "no", consent }, { ...trusted, origin }));
   assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "access_denied");
 
-  const grant = await approve(auth, consent);
+  assert.equal((await approve(auth, consent)).status, 400);
+  const grant = await approve(auth, await getConsent(auth));
   const location = new URL(grant.headers.get("location"));
   assert.equal(location.origin + location.pathname, callback);
   assert.equal(location.searchParams.get("state"), "client-state");
@@ -116,9 +117,90 @@ test("MCP OAuth discovery, SSO consent, PKCE, read scope and revocation", { skip
   await f.pool.query("DELETE FROM app_grants WHERE app_id='openseo' AND subject='test-subject'");
   assert.equal((await invoke()).status, 401);
   assert.equal((await call("/_ard/openseo-mcp", { method: "POST", headers: { ...trusted, origin } })).status, 403);
+  await f.pool.query("INSERT INTO app_grants VALUES ('openseo',$1,'test-subject')", [issuer]);
+  const pending = await getConsent(auth);
+  await f.pool.query("DELETE FROM app_grants WHERE app_id='openseo' AND subject='test-subject'");
   await f.restartGateway({ newRedirects: [] });
   assert.equal((await revoke(trusted)).status, 200);
   await f.restartGateway({ newRedirects: [callback] });
   await f.pool.query("INSERT INTO app_grants VALUES ('openseo',$1,'test-subject')", [issuer]);
   assert.equal((await invoke()).status, 401);
+  assert.equal((await approve(auth, pending)).status, 400);
+});
+
+test("loopback ports bind at code exchange, offline refresh rotates and detects replay", { skip: !hasDatabase }, async (t) => {
+  const local = "http://127.0.0.1:39101/oauth";
+  const f = await fixture({ mcpRedirects: [callback, "http://127.0.0.1/oauth", "http://[::1]/oauth"] });
+  t.after(() => f.close());
+  await f.pool.query("INSERT INTO app_grants VALUES ('openseo',$1,'test-subject')", [issuer]);
+  const sid = tokenFor("q");
+  await f.db.openSession(sid, issuer, "test-subject", "fixture@example.test", host);
+  const call = (path, opts) => request(f.port, host, path, opts);
+  const register = (uri) => call("/_ard/openseo-mcp/register", jsonPost({ redirect_uris: [uri] }));
+  for (const uri of ["http://localhost:39101/oauth", "http://127.0.0.2:39101/oauth", "http://127.0.0.1:39101/wrong",
+    "http://127.0.0.1:22/oauth", "http://127.0.0.1/oauth", "http://2130706433:39101/oauth", "http://127.0.0.1:39101/oauth?x=x"]) {
+    assert.equal((await register(uri)).status, 400);
+  }
+  assert.equal((await register("http://[::1]:40543/oauth")).status, 201);
+  const { client_id } = await (await register(local)).json();
+  assert.equal((await (await register("http://127.0.0.1:39102/oauth")).json()).client_id, client_id);
+  const authorization = "/mcp/authorize?" + new URLSearchParams({
+    client_id, redirect_uri: local, response_type: "code", state: "offline",
+    code_challenge_method: "S256", code_challenge: pkce, scope: "mcp:read offline_access",
+  });
+  const approve = async (offline) => {
+    const page = await call(authorization, { headers: cookie(sid) });
+    assert.equal(page.status, 200);
+    const consent = /name="consent" value="([^"]+)"/.exec(await page.text())[1];
+    const reply = await call(authorization, formPost({ accept: "yes", consent, ...(offline ? { offline: "yes" } : {}) },
+      { ...cookie(sid), origin }));
+    const redirect = new URL(reply.headers.get("location"));
+    assert.equal(redirect.origin + redirect.pathname, local);
+    return redirect.searchParams.get("code");
+  };
+  const token = (params) => call("/_ard/openseo-mcp/token", formPost({ client_id, ...params }));
+  const exchange = (code, uri = local) => token({
+    grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: uri,
+  });
+  const online = await (await exchange(await approve(false))).json();
+  assert.equal(online.refresh_token, undefined);
+  const code = await approve(true);
+  assert.equal((await exchange(code, "http://127.0.0.1:39102/oauth")).status, 400);
+  const first = await (await exchange(code)).json();
+  assert.equal(first.scope, "mcp:read offline_access");
+  assert.match(first.refresh_token, /^ardrefresh_/);
+  const rotate = (old, overrides = {}) => token({ grant_type: "refresh_token", refresh_token: old, ...overrides });
+  const access = (value) => call("/mcp", { headers: { authorization: `Bearer ${value}` } });
+  assert.equal((await rotate(first.refresh_token)).status, 429);
+  await f.pool.query("UPDATE openseo_mcp_refresh SET rotate_after=now()");
+  assert.equal((await rotate(first.refresh_token, { scope: "mcp:write offline_access" })).status, 400);
+  const otherClient = (await (await register(callback)).json()).client_id;
+  assert.equal((await rotate(first.refresh_token, { client_id: otherClient })).status, 400);
+  const second = await (await rotate(first.refresh_token)).json();
+  assert.equal(second.scope, first.scope);
+  assert.notEqual(second.refresh_token, first.refresh_token);
+  assert.equal((await access(first.access_token)).status, 401);
+  assert.equal((await access(second.access_token)).status, 200);
+  assert.equal((await rotate(first.refresh_token)).status, 400);
+  assert.equal((await rotate(second.refresh_token)).status, 400);
+  assert.equal((await access(second.access_token)).status, 401);
+  const fresh = await (await exchange(await approve(true))).json();
+  await f.pool.query("UPDATE openseo_mcp_refresh SET rotate_after=now()");
+  const raced = await Promise.all([rotate(fresh.refresh_token), rotate(fresh.refresh_token)]);
+  assert.deepEqual(raced.map((result) => result.status).sort(), [200, 400]);
+  const lostFamily = await raced.find((result) => result.ok).json();
+  assert.equal((await access(lostFamily.access_token)).status, 401);
+  const stillOnline = await access(online.access_token);
+  assert.equal(stillOnline.status, 200);
+  const untilRevoked = await (await exchange(await approve(true))).json();
+  await f.pool.query("UPDATE openseo_mcp_refresh SET rotate_after=now()");
+  const [rotation, revoked] = await Promise.all([
+    rotate(untilRevoked.refresh_token),
+    call("/_ard/openseo-mcp?revoke-oauth=1", { method: "POST", headers: { ...cookie(sid), origin } }),
+  ]);
+  assert.equal(revoked.status, 200);
+  assert([200, 400].includes(rotation.status));
+  if (rotation.ok) assert.equal((await access((await rotation.json()).access_token)).status, 401);
+  assert.equal((await access(untilRevoked.access_token)).status, 401);
+  assert.equal((await rotate(untilRevoked.refresh_token)).status, 400);
 });

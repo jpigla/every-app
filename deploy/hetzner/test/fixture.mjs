@@ -26,7 +26,7 @@ export async function listen(server) {
   return server.address().port;
 }
 
-export async function fixture({ mcpRedirects } = {}) {
+export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicReports } = {}) {
   if (!database) throw new Error("Provide ARD_TEST_DATABASE_URL pointing to a disposable PostgreSQL cluster");
   const admin = new pg.Pool({ connectionString: database });
   const name = "ard_test_" + randomUUID().replaceAll("-", "");
@@ -87,11 +87,20 @@ export async function fixture({ mcpRedirects } = {}) {
     received.push({ path: req.url, headers: req.headers });
     res.setHeader("Set-Cookie", "__Host-ard_session=app; Path=/; Secure");
     res.setHeader("Clear-Site-Data", '"cookies"');
+    if (publicReports && /^\/e\/[a-z]{32}$/.test(req.url)) {
+      res.removeHeader("Set-Cookie");
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "content-security-policy": "default-src 'none'; frame-ancestors *",
+      }).end("<p>Anonymous widget fixture</p>");
+      return;
+    }
     if (mcpRedirects && req.url === "/mcp") return res.end("OpenSEO fixture");
     return probe(req, res);
   });
   const apps = parseApps(host, '[{"id":"probe","name":"Probe","target":"http://10.89.20.2:8080"}]');
   const backendPort = await listen(backend);
+  if (workspaceMcp) Object.assign(apps.get(appHost), { mcpTools: true, adminGroup: "probe-admin" });
   apps.get(appHost).upstream = new URL(`http://127.0.0.1:${backendPort}`);
   if (mcpRedirects) {
     const seoApp = parseApps(host, '[{"id":"openseo","name":"OpenSEO","target":"http://10.89.20.2:8080"}]')
@@ -100,7 +109,7 @@ export async function fixture({ mcpRedirects } = {}) {
     apps.set(seoApp.hostname, seoApp);
   }
   const makeServer = () => serverFor(application({
-    baseHost: host, apps, settings, key, db,
+    baseHost: host, apps, settings, key, db, workspaceMcp, fetchTools, publicReports,
     ...(mcpRedirects ? { mcpDb: mcpStore(pool), mcpOAuthDb: oauthStore(pool),
       mcpRedirects: parseMcpRedirects(JSON.stringify(redirects)) } : {}),
     provider: createOidc(settings, db, async () => config),

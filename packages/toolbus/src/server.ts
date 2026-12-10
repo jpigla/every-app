@@ -20,7 +20,7 @@ import { listBuiltinTools, type BuiltinHostOptions } from "./builtins";
 import { executeToolCall } from "./execute";
 import { isPlainObject } from "./io";
 import { displayedToolName, exposedToolName } from "./names";
-import { evaluateToolPolicy } from "./policy";
+import { evaluateToolPolicy, principalForApp } from "./policy";
 import type {
   ToolBusApp,
   ToolBusDeps,
@@ -123,7 +123,7 @@ export function listTools(
   if (view.surface === "gateway" && view.listing === "compact") return tools;
   for (const app of [...view.apps].sort(byKey((item) => item.appId))) {
     for (const tool of [...app.tools].sort(byKey((item) => item.name))) {
-      if (evaluateToolPolicy(tool, view.principal).action === "allow") {
+      if (evaluateToolPolicy(tool, principalForApp(view.principal, app)).action === "allow") {
         tools.push(toMcpTool(view, app, tool));
       }
     }
@@ -184,6 +184,7 @@ export function createToolBusServer(
   server.setRequestHandler("tools/list", async () => ({
     tools: listTools(view, {
       workspace: deps.workspace !== undefined,
+      ...(deps.workspace?.supports ? { workspaceSupports: deps.workspace.supports } : {}),
       providers: deps.workspace?.providers === true,
     }),
   }));

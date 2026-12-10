@@ -34,6 +34,8 @@ export interface ToolBusTool {
 export interface ToolBusApp {
   /** The gateway's row id (`apps.id`), for the audit line. */
   rowId: string;
+  /** A host may resolve a more specific role for this app in this request. */
+  appRole?: string;
   /** Manifest id: the tool-name prefix. */
   appId: string;
   /**
@@ -239,6 +241,8 @@ export interface ToolBusSigning {
  * on); a thrown error becomes a generic tool error, never a stack.
  */
 export interface WorkspaceHost {
+  /** Optional subset for a host backed by fewer platform services. */
+  supports?(name: string): boolean;
   run(
     name: string,
     args: JsonObject,

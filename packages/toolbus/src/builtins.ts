@@ -26,7 +26,7 @@
 import type { Tool } from "@modelcontextprotocol/server";
 import type { ToolCallResultV1 } from "@every-app/sdk/internal";
 import { namespacedToolName } from "./names";
-import { evaluateToolPolicy } from "./policy";
+import { evaluateToolPolicy, principalForApp } from "./policy";
 import type {
   JsonObject,
   McpAccess,
@@ -53,16 +53,18 @@ export type ListingMode = NonNullable<ToolBusView["listing"]>;
  */
 export interface BuiltinHostOptions {
   workspace?: boolean;
+  workspaceSupports?: (name: string) => boolean;
   providers?: boolean;
 }
 
 /** Whether the host runs this `host`-kind tool: its handlers, and what the tool needs beyond them. */
 function hostRuns(
-  tool: { needs?: "providers" },
+  tool: { name: string; needs?: "providers" },
   host: BuiltinHostOptions,
 ): boolean {
   return (
     host.workspace === true &&
+    (host.workspaceSupports?.(tool.name) ?? true) &&
     (tool.needs !== "providers" || host.providers === true)
   );
 }
@@ -204,7 +206,7 @@ function visibleTools(
   }
   for (const app of view.apps) {
     for (const tool of app.tools) {
-      if (evaluateToolPolicy(tool, view.principal).action === "allow") {
+      if (evaluateToolPolicy(tool, principalForApp(view.principal, app)).action === "allow") {
         visible.push({ appId: app.appId, tool });
       }
     }
@@ -214,7 +216,7 @@ function visibleTools(
 
 function visibleToolCount(view: ToolBusView, app: ToolBusApp): number {
   return app.tools.filter(
-    (tool) => evaluateToolPolicy(tool, view.principal).action === "allow",
+    (tool) => evaluateToolPolicy(tool, principalForApp(view.principal, app)).action === "allow",
   ).length;
 }
 

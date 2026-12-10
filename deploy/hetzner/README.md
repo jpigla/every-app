@@ -120,21 +120,46 @@ Der Link **OpenSEO MCP** erstellt ein persönliches, 30 Tage gültiges Token
 für den Bearer-fähigen Client am Portalpfad `/mcp`. Neue Ausgabe oder
 Widerruf invalidiert das alte Token. Ein nicht mehr zugelassenes Konto
 kann sein Token auch vor Fristablauf nicht verwenden. Toolnamen sind wie im
-nativen Gateway mit `openseo_` präfixiert. Der plattformweite Multi-App-ToolBus
-und die `everyapp_*`-Werkzeuge sind nicht Teil dieses Ports.
+nativen Gateway mit `openseo_` präfixiert. Ein persönliches Token bleibt auf
+OpenSEO beschränkt.
 
-OAuth-Discovery, DCR, Browser-Consent und PKCE S256 sind optional am selben
-Portal verfügbar. In `config/gateway.env` die exakten Client-Rücksprünge als
-JSON-Array setzen, etwa `OPENSEO_MCP_REDIRECT_URIS=["https://client.example.org/oauth/callback"]`.
-Ohne Liste bleibt nur manueller Bearer-Zugang aktiv. Ausschließlich
-vertrauenswürdige HTTPS-Callbacks oder feste lokale HTTP-Loopback-Adressen
-zulassen. Keine Wildcards, Querys, dynamischen Ports oder
-Rücksprünge auf das Portal selbst. Nur serverseitige oder Desktop-Clients
-ohne Browser-CORS auf den Maschinenendpunkten sind vorgesehen. OAuth-Tokens
-sind eine Stunde gültig und werden ohne Refresh mit erneutem Consent
-ausgestellt. Der Benutzer kann alle seine OAuth-Verbindungen im Portal
-widerrufen. Kein öffentliches Programm darf den ungefilterten Querystring
-der Autorisierungsroute oder Token- und Registrierungs-Requests protokollieren.
+In `config/gateway.env` werden erlaubte Client-Rücksprünge als JSON-Array
+konfiguriert, etwa `OPENSEO_MCP_REDIRECT_URIS=["https://client.example.org/oauth/callback","http://127.0.0.1/oauth","http://[::1]/oauth"]`.
+HTTPS braucht immer exakte Übereinstimmung. Ein Loopback-Eintrag **ohne Port**
+erlaubt wechselnde nichtprivilegierte Ports bei exakt derselben IP und
+demselben Pfad. Ein Eintrag mit Port ist exakt. Keine Wildcards, Querys,
+`localhost` oder Rücksprünge zum Portal. Ohne Liste bleibt nur manueller
+Bearer-Zugang. PKCE S256 ist obligatorisch. Der Client muss für einen
+Refresh ausdrücklich `offline_access` anfordern und im Browser bestätigen
+lassen. Zugriffstokens halten eine Stunde, die rotierende Refresh-Familie
+maximal 30 Tage. Refresh nicht parallel versuchen. Ein zweiter Gebrauch
+eines alten Refresh-Tokens widerruft die betreffende Familie. Alle eigenen
+OAuth-Verbindungen lassen sich am Portal auch bei deaktiviertem Callback
+widerrufen. Kein Access-Log darf Callback-Querys oder Authorization enthalten.
+
+`EVERYAPP_WORKSPACE_MCP=1` aktiviert zusätzlich das OAuth-Scope
+`mcp:workspace`. In der App-Registry aktiviert `"mcpTools":true` eine weitere,
+bereits registrierte und SDK-fähige App. Optional ordnet `"adminGroup":"probe-admin"`
+eine vorhandene Gruppe ausschließlich dieser App zu. Der Gateway spricht nur ihren
+signierten Tool-Vertrag am privaten Ziel. Er prüft ihre Freigabe bei Liste
+und Aufruf, erbt keine Adminrechte von einer anderen App und hält
+Kataloge höchstens 60 Sekunden im Speicher. Pro Gateway höchstens 16
+ToolBus-Apps. Die explizite Gruppe `workspace-admin` schaltet zusätzlich
+`everyapp_workspace_show`, `everyapp_workspace_users`,
+`everyapp_workspace_groups` und `everyapp_workspace_apps` frei.
+Andere administrative Cloud-Werkzeuge und Dienste sind hier nicht verdrahtet.
+
+`OPENSEO_PUBLIC_REPORTS=1` nur zusammen mit derselben Freigabe im OpenSEO-Dienst
+einschalten. Öffentliche Routen sind auf OpenSEO und auf Report-/Embed-
+Capabilities beschränkt. Keine Browser-Cookies oder fremden Trust-Header
+gehen mit. Nur die Embed-Seite kann ausdrücklich auf einer fremden Origin
+geframed werden. Anonyme Embed-RPCs sind auf 16 KiB, 30 Aufrufe je Token pro
+Minute sowie einen Gateway-weiten Schutz begrenzt. Keine Pfade mit Report-,
+Embed- oder Map-Token protokollieren. Die Traefik-Vorlage deaktiviert
+Zugriffslogs und Traces für beide betroffenen Router. Beim Restore entfernt
+`ops/restore-db.sh` wiederhergestellte MCP-Zugangsdaten. Die App-Publikations-
+Generation muss vor Reaktivierung öffentlicher Routen unabhängig rotiert
+werden, damit Links aus einem älteren Backup nicht wieder funktionieren.
 
 `OPENSEO_ENABLE_TRANSFER=1` in der Gateway-Env gibt den exakten POST-Pfad
 für die Übernahme eines passenden Standalone-Datenstands frei. Vorher

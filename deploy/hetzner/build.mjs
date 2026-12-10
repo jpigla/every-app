@@ -13,5 +13,8 @@ await build({
   outExtension: { ".js": ".mjs" },
   external: ["pg", "openid-client"],
   nodePaths: [path("node_modules")],
-  alias: { "@every-app/sdk/internal": path("../../packages/sdk/src/internal/index.ts") },
+  alias: {
+    "@every-app/sdk/internal": path("../../packages/sdk/src/internal/index.ts"),
+    "@every-app/toolbus": path("../../packages/toolbus/src/index.ts"),
+  },
 });

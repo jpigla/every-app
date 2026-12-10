@@ -16,14 +16,17 @@ const authCookie = `__Host-ard_session=${sessionToken}`;
 const wsKey = Buffer.alloc(16, 5).toString("base64");
 const providerToken = "d".repeat(64);
 
-async function fixture(t, { transferEnabled = false } = {}) {
+async function fixture(t, { transferEnabled = false, publicReports = false } = {}) {
   const calls = [];
   let allowed = true;
   let admin = false;
   let mcpCredential;
   const target = http.createServer((req, res) => {
     calls.push(req.headers);
-    res.writeHead(200, { "set-cookie": "backend=must-not-pass", "x-tss-serialized": "true", "x-tss-raw": "true" }).end("openseo");
+    const embed = req.url.startsWith("/e/") && !req.url.endsWith("/data");
+    res.writeHead(200, { "set-cookie": "backend=must-not-pass", "x-tss-serialized": "true", "x-tss-raw": "true",
+      ...(embed ? { "content-type": "text/html", "content-security-policy": "default-src 'none'; frame-ancestors *" } : {}),
+    }).end("openseo");
   });
   const sockets = new Set();
   t.after(() => {
@@ -48,7 +51,7 @@ async function fixture(t, { transferEnabled = false } = {}) {
     key: privateKey.export({ type: "pkcs8", format: "pem" }),
     provider: { login: () => new Response(null, { status: 303 }) },
     providerValues: { token: providerToken, DATAFORSEO_API_KEY: "fixture:secret" },
-    transferEnabled,
+    transferEnabled, publicReports,
     mcpDb: {
       issue: async (row, token) => { mcpCredential = { row, token }; },
       revoke: async () => { mcpCredential = undefined; },
@@ -198,4 +201,50 @@ test("a sandbox map copyright request receives a public marker but no identity c
   assert.equal(f.calls[0].cookie, undefined);
   assert.equal(f.calls[0]["x-everyapp-identity"], undefined);
   assert(f.calls[0]["x-everyapp-public"]);
+});
+
+test("public report and embed paths are strictly allowlisted and carry no ambient identity", async (t) => {
+  const f = await fixture(t, { publicReports: true });
+  const token = "z".repeat(32);
+  const same = "https://" + appHost;
+  for (const path of [`/s/${token}`, `/s/${token}/raw`, `/s/${token}/og.png`, `/e/${token}/search-console`, "/report-widgets/v1.js"]) {
+    const result = await request(f.port, appHost, path, { headers: {
+      cookie: authCookie, "x-everyapp-identity": "fake", "sec-fetch-dest": "iframe",
+    } });
+    assert.equal(result.status, 200);
+    assert.match(result.headers.get("cache-control"), /no-store/);
+    assert.equal(result.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(result.headers.get("set-cookie"), null);
+    if (path.startsWith("/e/")) {
+      assert.match(result.headers.get("content-security-policy"), /frame-ancestors \*/);
+      assert.equal(result.headers.get("x-frame-options"), null);
+    } else {
+      assert.equal(result.headers.get("x-frame-options"), "DENY");
+    }
+    assert.equal(f.calls.at(-1)["x-everyapp-identity"], undefined);
+    assert.equal(f.calls.at(-1).cookie, undefined);
+    assert.equal(f.calls.at(-1)["sec-fetch-dest"], "iframe");
+    assert.equal((await jwtVerify(f.calls.at(-1)["x-everyapp-public"], publicKey, {
+      issuer: "https://" + host, audience: "every-ard-openseo", algorithms: ["RS256"],
+    })).payload.typ, "public");
+  }
+  assert.equal((await request(f.port, appHost, `/s/${token}/private`)).status, 401);
+  assert.equal((await request(f.port, appHost, `/s/${token}/raw`, {
+    method: "POST", headers: { origin: same },
+  })).status, 401);
+  const post = (body, origin = same) => request(f.port, appHost, `/e/${token}/data`, {
+    method: "POST", headers: { origin, "content-type": "application/json" }, body,
+  });
+  assert.equal((await post("{}", "https://other.invalid")).status, 403);
+  assert.equal((await post("a".repeat(16_385))).status, 413);
+  assert.equal((await post("{}")).status, 200);
+  for (let i = 0; i < 28; i++) assert.equal((await post("{}")).status, 200);
+  assert.equal((await post("{}")).status, 429);
+  f.promote();
+  const provider = () => request(f.port, host, "/_ard/providers/openseo/api/integrations/embeds/creator", { headers: {
+    authorization: `Bearer ${providerToken}`, "x-everyapp-user": "person",
+  } });
+  assert.deepEqual(await (await provider()).json(), { allowed: true });
+  f.revoke();
+  assert.deepEqual(await (await provider()).json(), { allowed: false });
 });

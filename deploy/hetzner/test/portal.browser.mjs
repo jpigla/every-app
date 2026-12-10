@@ -8,9 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appHost, fixture, host, issuer, listen, request } from "./fixture.mjs";
 
-test("Chromium: login, per-origin session, launch and revocation", async () => {
+test("Chromium: portal, offline consent and external public embed", async () => {
   const callback = "https://client.example.test/oauth/callback";
-  const f = await fixture({ mcpRedirects: [callback] });
+  const f = await fixture({ mcpRedirects: [callback], publicReports: true });
+  const embedToken = "e".repeat(32);
+  const embedUrl = "https://openseo." + host + "/e/" + embedToken;
   let callbackCookie;
   const temp = await mkdtemp(join(tmpdir(), "ard-browser-"));
   let browser, tls;
@@ -21,6 +23,10 @@ test("Chromium: login, per-origin session, launch and revocation", async () => {
       (incoming, res) => {
         if (incoming.headers.host === new URL(issuer).host && incoming.url.startsWith("/authorize?")) {
           res.writeHead(303, { location: f.authorize(issuer + incoming.url) }).end();
+          return;
+        }
+        if (incoming.headers.host === new URL(callback).host && incoming.url === "/frame") {
+          res.writeHead(200, { "content-type": "text/html" }).end(`<iframe title="OpenSEO" src="${embedUrl}"></iframe>`);
           return;
         }
         if (incoming.headers.host === new URL(callback).host) {
@@ -65,11 +71,12 @@ test("Chromium: login, per-origin session, launch and revocation", async () => {
     const { client_id } = await client.json();
     const authorization = origin + "/mcp/authorize?" + new URLSearchParams({
       client_id, redirect_uri: callback, response_type: "code", state: "browser-test",
-      resource: origin + "/mcp", scope: "mcp:read mcp:write", code_challenge_method: "S256",
+      resource: origin + "/mcp", scope: "mcp:read mcp:write offline_access", code_challenge_method: "S256",
       code_challenge: createHash("sha256").update("v".repeat(43)).digest("base64url"),
     });
     await page.goto(authorization);
     await expect(page.getByRole("heading", { name: "Externe OpenSEO-Verbindung" })).toBeVisible();
+    await page.getByRole("checkbox", { name: "Verbindung bis zu 30 Tage ohne erneute Anmeldung erlauben" }).check();
     await page.getByRole("button", { name: "Nur Lesezugriff erlauben" }).click();
     await expect(page.locator("body")).toContainText("MCP callback received");
     const result = new URL(page.url());
@@ -82,7 +89,18 @@ test("Chromium: login, per-origin session, launch and revocation", async () => {
         code: result.searchParams.get("code"), code_verifier: "v".repeat(43) }).toString(),
     });
     expect(token.status).toBe(200);
-    expect((await token.json()).scope).toBe("mcp:read");
+    const issued = await token.json();
+    expect(issued.scope).toBe("mcp:read offline_access");
+    expect(issued.refresh_token).toMatch(/^ardrefresh_/);
+    const anonymous = await browser.newContext({ ignoreHTTPSErrors: true });
+    const external = await anonymous.newPage();
+    await external.goto(new URL("/frame", callback).href);
+    await expect(external.frameLocator('iframe[title="OpenSEO"]').locator("body"))
+      .toContainText("Anonymous widget fixture");
+    const forwarded = f.received.find(({ path }) => path.endsWith(embedToken));
+    expect(forwarded.headers["x-everyapp-public"]).toBeTruthy();
+    expect(forwarded.headers.cookie).toBeUndefined();
+    expect(forwarded.headers["x-everyapp-identity"]).toBeUndefined();
   } finally {
     await browser?.close();
     if (tls) await new Promise((resolve) => tls.close(resolve));

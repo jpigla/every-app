@@ -69,8 +69,8 @@ export function store(pool) {
         WHERE s.token_hash=$1 AND s.host=$2 AND s.issuer=$3 AND s.expires_at > now() AND m.enabled`,
       [hash(token), host, issuer])).rows[0] ?? null;
     },
-    async mayOpen({ issuer, subject }, appId) {
-      return (await pool.query(`SELECT EXISTS (
+    async mayOpen({ issuer, subject }, appId, connection = pool) {
+      return (await connection.query(`SELECT EXISTS (
         SELECT 1 FROM members m WHERE m.issuer=$1 AND m.subject=$2 AND m.enabled
         AND (EXISTS (SELECT 1 FROM app_grants a WHERE a.issuer=m.issuer AND a.subject=m.subject AND a.app_id=$3)
         OR EXISTS (SELECT 1 FROM group_members gm JOIN group_grants gg USING (group_name)
@@ -88,6 +88,36 @@ export function store(pool) {
       ), counted AS (SELECT id, email, count(*) OVER (PARTITION BY email) AS n FROM latest)
       SELECT id, email, '' AS name, 'member' AS role FROM counted WHERE n = 1`, [issuer]);
       return result.rows;
+    },
+    async hasGroup({ issuer, subject }, group) {
+      return (await pool.query(`SELECT EXISTS (SELECT 1 FROM members m JOIN group_members g USING (issuer,subject)
+        WHERE m.issuer=$1 AND m.subject=$2 AND m.enabled AND g.group_name=$3) AS allowed`,
+      [issuer, subject, group])).rows[0].allowed;
+    },
+    async isWorkspaceAdmin({ issuer, subject }) {
+      return (await pool.query(`SELECT EXISTS (SELECT 1 FROM members m JOIN group_members g USING (issuer,subject)
+        WHERE m.issuer=$1 AND m.subject=$2 AND m.enabled AND g.group_name='workspace-admin') AS allowed`,
+      [issuer, subject])).rows[0].allowed;
+    },
+    async workspaceCounts(issuer) {
+      return (await pool.query(`SELECT
+        (SELECT count(*)::int FROM members WHERE issuer=$1) AS members,
+        (SELECT count(*)::int FROM (
+          SELECT group_name FROM group_members WHERE issuer=$1 UNION SELECT group_name FROM group_grants
+        ) groups) AS groups`, [issuer])).rows[0];
+    },
+    async workspaceMembers(issuer) {
+      return (await pool.query(`SELECT m.subject AS id, m.verified_email AS email, NOT m.enabled AS deactivated,
+        CASE WHEN g.subject IS NOT NULL THEN 'admin' ELSE 'member' END AS role
+        FROM members m LEFT JOIN group_members g ON g.issuer=m.issuer AND g.subject=m.subject AND g.group_name='workspace-admin'
+        WHERE m.issuer=$1 ORDER BY m.subject LIMIT 250`, [issuer])).rows;
+    },
+    async workspaceGroups(issuer) {
+      return (await pool.query(`SELECT name, name AS id,
+        (SELECT count(*)::int FROM group_members WHERE issuer=$1 AND group_name=name) AS members,
+        (SELECT count(*)::int FROM group_grants WHERE group_name=name) AS apps
+        FROM (SELECT group_name AS name FROM group_members WHERE issuer=$1
+          UNION SELECT group_name AS name FROM group_grants) groups ORDER BY name LIMIT 250`, [issuer])).rows;
     },
     async isOpenSeoAdmin({ issuer, subject }) {
       return (await pool.query(`SELECT EXISTS (

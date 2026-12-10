@@ -14,6 +14,8 @@ import { createMcpOAuth, MCP_AUTHORIZE, oauthStore, parseMcpRedirects } from "./
 import { authenticateMcp, MCP_ROUTE, MCP_SETTINGS, mcpSettings, mcpStore, mcpUnauthorized } from "./openseo-mcp.mjs";
 import { handleGatewayRequest } from "../../../packages/perimeter/src/gateway.ts";
 import { clearSession, createOidc, readCookie } from "./oidc.mjs";
+import { publicReportLimits, reportRoute } from "./public-reports.mjs";
+import { createWorkspaceToolBus } from "./toolbus.mjs";
 import { migrate, store } from "./store.mjs";
 
 const DNS = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -23,7 +25,7 @@ const REPORT_MAP = /^\/report-map\/[0-9.~a-f-]+\/(?:copyright|\d+\/\d+\/\d+)$/;
 const TRANSFER_PATH = "/api/every-app-transfer";
 const PROXIED_METHODS = new Set([...SAFE, "POST", "PUT", "PATCH", "DELETE"]);
 const noStore = { "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
-const inbound = ["accept", "accept-language", "content-type", "range", "if-range", "origin", "sec-fetch-site", "x-everyapp-identity"];
+const inbound = ["accept", "accept-language", "content-type", "range", "if-range", "origin", "sec-fetch-site", "x-everyapp-identity", "sec-fetch-dest"];
 const outbound = ["content-type", "content-disposition", "content-range", "accept-ranges", "location",
   "content-security-policy", "permissions-policy", "x-frame-options", "x-content-type-options"];
 
@@ -32,9 +34,10 @@ export function parseApps(baseHost, json) {
   const parsed = JSON.parse(json);
   if (!Array.isArray(parsed)) throw new Error("App registry must be an array");
   const apps = new Map();
-  for (const { id, name, target } of parsed) {
+  for (const { id, name, target, mcpTools, adminGroup } of parsed) {
     if (typeof id !== "string" || !APP_ID.test(id) || typeof name !== "string" || !name.trim()
-        || typeof target !== "string") throw new Error("Invalid app registry entry");
+        || typeof target !== "string" || (mcpTools !== undefined && typeof mcpTools !== "boolean") || id === "everyapp"
+        || (adminGroup !== undefined && (typeof adminGroup !== "string" || !APP_ID.test(adminGroup)))) throw new Error("Invalid app registry entry");
     const upstream = new URL(target);
     const [a, b] = upstream.hostname.split(".").map(Number);
     const privateAddress = isIPv4(upstream.hostname) &&
@@ -43,7 +46,7 @@ export function parseApps(baseHost, json) {
         || upstream.search || upstream.hash) throw new Error("App target must be an internal HTTP origin");
     const hostname = `${id}.${baseHost}`;
     if (apps.has(hostname)) throw new Error("Duplicate app hostname");
-    apps.set(hostname, { upstream, hostname, appId: id, workerName: `every-ard-${id}`, tier: "service_binding",
+    apps.set(hostname, { upstream, hostname, appId: id, adminGroup, mcpTools: mcpTools === true, workerName: `every-ard-${id}`, tier: "service_binding",
       scope: "org", organizationId: "ard", status: "active", manifest: { id, name } });
   }
   return apps;
@@ -87,7 +90,9 @@ async function fetchApp(request, app) {
       if (request.headers.has(key)) headers.set(key, request.headers.get(key));
     }
   }
-  if (app.appId === OPENSEO_ID && REPORT_MAP.test(publicUrl.pathname) && request.headers.has("x-everyapp-public")) {
+  if (app.appId === OPENSEO_ID &&
+      (REPORT_MAP.test(publicUrl.pathname) || reportRoute(publicUrl.pathname, request.method)) &&
+      request.headers.has("x-everyapp-public")) {
     headers.set("x-everyapp-public", request.headers.get("x-everyapp-public"));
   }
   headers.set("accept-encoding", "identity");
@@ -124,7 +129,7 @@ async function fetchApp(request, app) {
 }
 
 export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db),
-    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false }) {
+    providerValues, fetchUpstream, googleDb, fetchGoogle, mcpDb, mcpOAuthDb, mcpRedirects = [], transferEnabled = false, publicReports = false, workspaceMcp = false, fetchTools }) {
   const issuer = `https://${baseHost}`;
   const seoApp = apps.get(`${OPENSEO_ID}.${baseHost}`);
   const google = seoApp && createGoogleWorkspace({ values: providerValues, portalOrigin: issuer,
@@ -133,13 +138,29 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     values: providerValues, issuer, memberIssuer: settings.issuer, google, audience: seoApp.workerName,
     publicKeys: [createPublicKey(key).export({ type: "spki", format: "pem" })],
     mayOpen: (subject) => db.mayOpen({ issuer: settings.issuer, subject }, OPENSEO_ID),
+    canPublishEmbed: publicReports ? async (subject) => {
+      const row = { issuer: settings.issuer, subject };
+      return await db.mayOpen(row, OPENSEO_ID) && await db.isOpenSeoAdmin(row);
+    } : null,
     listTransferMembers: transferEnabled ? () => db.openseoTransferMembers(settings.issuer) : null,
     fetchUpstream,
   }) : null;
-  const mcpOAuth = seoApp && settings && provider && createMcpOAuth({
+  const appRole = async (member, app) => {
+    const elevated = app.appId === OPENSEO_ID
+      ? await db.isOpenSeoAdmin(member)
+      : app.adminGroup && await db.hasGroup(member, app.adminGroup);
+    return elevated ? "admin" : "member";
+  };
+  const toolBus = workspaceMcp && settings && createWorkspaceToolBus({ key, issuer, apps, db, appRole, fetchTools });
+  const mcpOAuth = (seoApp || toolBus) && settings && provider && createMcpOAuth({
     origin: issuer, memberIssuer: settings.issuer, redirects: mcpRedirects, store: mcpOAuthDb,
+    workspaceEnabled: Boolean(toolBus),
+    mayConnect: (member, connection) => member.workspace
+      ? toolBus && toolBus.mayConnect(member, connection)
+      : seoApp && db.mayOpen(member, OPENSEO_ID, connection),
   });
   let mcpActive = 0;
+  const limitPublicReport = publicReportLimits();
   return async (request, healthProbe = false, upgradeTo = null) => {
     const url = new URL(request.url);
     const host = url.host;
@@ -159,14 +180,17 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       if (handled) return handled;
     }
     if (isPortal && url.pathname === MCP_ROUTE) {
-      if (!seoApp || !settings || !mcpDb) return new Response(null, { status: 404 });
+      if ((!seoApp && !toolBus) || !settings || !mcpDb) return new Response(null, { status: 404 });
       if (!["POST", "GET", "DELETE"].includes(request.method)) return new Response(null, { status: 405 });
       const row = await authenticateMcp(request, settings.issuer, mcpDb) ?? await mcpOAuth?.authenticate(request);
-      if (!row || !await db.mayOpen(row, OPENSEO_ID)) return mcpUnauthorized(mcpOAuth ? issuer : null);
+      if (!row || (row.workspace ? !toolBus : !seoApp || !await db.mayOpen(row, OPENSEO_ID))) {
+        return mcpUnauthorized(mcpOAuth ? issuer : null);
+      }
       if (mcpActive >= 8) return new Response(null, { status: 429 });
       mcpActive++;
       try {
-        const orgRole = await db.isOpenSeoAdmin(row) ? "admin" : "member";
+        if (row.workspace) return await toolBus.serve(request, row);
+        const orgRole = await appRole(row, seoApp);
         const identity = await mintIdentityJwt(key, {
           audience: seoApp.workerName, issuer, channel: "api", scopes: row.scope === "mcp:read" ? ["mcp", "mcp:read"] : ["mcp"],
           actor: { sub: row.client_id ? "oauth:" + row.client_id : "pat:openseo-hetzner" },
@@ -213,15 +237,14 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       const row = await session();
       if (!row) return request.method === "GET" ? provider.login(url.origin, url.pathname + url.search) :
         new Response(null, { status: 401 });
-      if (!await db.mayOpen(row, OPENSEO_ID)) return new Response(null, { status: 403 });
       return mcpOAuth.authorize(request, url, row, readCookie(request));
     }
     if (isPortal && url.pathname === MCP_SETTINGS) {
-      if (!seoApp || !mcpDb) return new Response(null, { status: 404 });
+      if ((!seoApp && !toolBus) || !mcpDb) return new Response(null, { status: 404 });
       const row = await session();
       if (!row) return request.method === "GET" ? provider.login(url.origin, MCP_SETTINGS) :
         new Response(null, { status: 401 });
-      const canIssue = await db.mayOpen(row, OPENSEO_ID);
+      const canIssue = seoApp && await db.mayOpen(row, OPENSEO_ID);
       return mcpSettings(request, row, mcpDb, mcpOAuthDb, canIssue);
     }
     if (url.pathname === "/_ard/logout" && request.method === "POST") {
@@ -243,6 +266,28 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       const visible = await Promise.all([...apps.values()].map(async (entry) =>
         await db.mayOpen(row, entry.appId) ? entry : null));
       return portal(visible.filter(Boolean));
+    }
+    const publicReport = publicReports && app.appId === OPENSEO_ID &&
+      reportRoute(url.pathname, request.method);
+    if (publicReport && !upgradeTo) {
+      if (request.headers.has("authorization") || request.headers.has("upgrade")) {
+        return new Response(null, { status: 400 });
+      }
+      const headers = new Headers();
+      // A member viewing their own public capability remains anonymous here.
+      for (const name of ["accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-dest"]) {
+        const value = request.headers.get(name);
+        if (value) headers.set(name, value);
+      }
+      return limitPublicReport(new Request(request, { headers }), publicReport, (incoming) =>
+        handleGatewayRequest(incoming, {
+          env: {}, issuer, privateKeyPem: key, launcherUrl: issuer, publicFrame: publicReport.frame === true,
+          resolveApp: async () => ({ ...app, manifest: {
+            ...app.manifest, public: [{ path: url.pathname, methods: [request.method] }],
+          } }),
+          authenticator: { sessionCookieNames: [], authenticate: async () => null, hasAppAccess: async () => false },
+          fetcherFor: () => ({ fetch: (outgoing) => fetchApp(outgoing, app) }),
+        }));
     }
     // Browser sessions only. Do not let a client-supplied bearer select the
     // perimeter's non-cookie CSRF branch.
@@ -272,7 +317,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
           if (reportMap) return null;
           const row = await session();
           if (!row) return null;
-          const orgRole = app.appId === OPENSEO_ID && await db.isOpenSeoAdmin?.(row) ? "admin" : "member";
+          const orgRole = await appRole(row, app);
           return { sub: row.subject, email: row.email, orgId: PORTAL_ORG, orgRole };
         },
         hasAppAccess: ({ sub }, { appId }) => db.mayOpen({ issuer: settings.issuer, subject: sub }, appId),
@@ -361,7 +406,9 @@ async function main() {
   const providerValues = providerFile === null ? null : parseProviderSettings(providerFile);
   const server = serverFor(application({ baseHost, apps, settings, key, db, providerValues, googleDb: googleStore(pool), mcpDb: mcpStore(pool),
     mcpOAuthDb, mcpRedirects: parseMcpRedirects(process.env.OPENSEO_MCP_REDIRECT_URIS),
-    transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1" }));
+    transferEnabled: process.env.OPENSEO_ENABLE_TRANSFER === "1",
+    publicReports: process.env.OPENSEO_PUBLIC_REPORTS === "1",
+    workspaceMcp: process.env.EVERYAPP_WORKSPACE_MCP === "1" }));
   server.listen(8080, "0.0.0.0");
   process.on("SIGTERM", () => server.close(async () => { await pool.end(); process.exit(0); }));
 }
