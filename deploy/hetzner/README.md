@@ -1,0 +1,94 @@
+# ARD SEO-Toolbox auf Hetzner
+
+Dieser erste Port verwendet den [EveryApp-Perimeter](../../packages/perimeter/src/gateway.ts) und das [SDK-Identitätsformat](../../packages/sdk/src/internal/identity.ts) unverändert. Ein Node-Prozess liefert den Launcher und bindet OIDC, PostgreSQL und private HTTP-Ziele an den Perimeter an. Die Cloudflare-Version bleibt parallel im Repository.
+
+```text
+Browser → bestehendes Traefik (TLS, exakte Hosts) → Loopback-Gateway
+                                                    ├─ OIDC → authentik
+                                                    ├─ PostgreSQL → Sessions & App-Freigaben
+                                                    └─ pro App isoliertes Podman-Netz → App
+```
+
+## Umfang und Entscheidungen
+
+| Cloudflare bzw. Upstream | Hetzner-Port |
+| --- | --- |
+| Worker Runtime, Vite/Cf-Build | Node, OCI-Image, Rootless Podman 4.9 und systemd-Benutzerdienste |
+| Better Auth und Cloudflare Access | authentik als OIDC-Provider, Authorization Code mit PKCE S256, State, Nonce, Signaturprüfung und hostgebundenen Sitzungen |
+| D1 und KV | Neues PostgreSQL-Schema für Portalmitglieder, Sitzungen und App-Freigaben. Kein Import von Upstream-D1/KV. |
+| Service Bindings, Dispatch und Worker-DNS | EveryApp-Perimeter mit fest konfigurierten privaten HTTP-Upstreams und je App eigenem Host. Signierte, kurzlebige RS256-Identität für genau eine Audience. |
+| TanStack-Verwaltung, Cloudflare-Installer, öffentliche App-Routen, AI-Provider, MCP/ToolBus, Rückkanal, PAT, WebSockets, native Clients | Nicht portiert. Launcher und App-Gateway sind getrennt von diesen Upstream-Funktionen. Keine Annahme, dass bestehende EveryApp-Worker unverändert laufen. |
+
+Die App-Registry ist eine private Betriebsdatei. Rollen/Freigaben gehören in PostgreSQL. Die Toolbox fragt sie auf jeder App-Anfrage ab, auch wenn bereits eine Sitzung besteht. Eine Gruppe ist hier eine **Portalgruppe**, keine automatisch synchronisierte authentik-Gruppe. Änderungen in authentik allein sperren keine bestehende Toolbox-Sitzung. Für sofortige Sperren zusätzlich das Portalmitglied deaktivieren oder die App-Freigabe in PostgreSQL entziehen. Die Sitzung läuft höchstens 30 Minuten. Toolbox-Logout widerruft alle Toolbox-Sitzungen dieses Kontos, aber nicht die Sitzung in authentik.
+
+Für unabhängig veröffentlichte Apps sind separate Repositories und Betriebsverzeichnisse sinnvoll. Für OpenSEO ist der [Fork bereits vorhanden](https://github.com/jpigla/open-seo) und [Self-Hosting vom Projekt beschrieben](https://github.com/every-app/open-seo/blob/main/docs/SELF_HOSTING_DOCKER.md). Die spätere Integration muss Anmeldung, Persistenz und MCP getrennt prüfen. Keine offene Ersteinrichtung, kein öffentlicher Backend-Port und kein Identitäts-Header ohne Verifikation. Für Apps ohne EveryApp-SDK einen app-spezifischen Adapter vorsehen, der das JWT prüft und nur die vom Backend erwartete Identität weitergibt. Die App bleibt für Autorisierung *innerhalb* ihrer eigenen Daten zuständig.
+
+Compose kann lokale Stacks abbilden, ist auf diesem Host für den Gateway-Betrieb aber nicht nötig. Coolify würde für die beauftragte Installation ein zweites Deployment-System und zusätzliche Docker-Rechte einführen. Hier nutzen wir den vorhandenen Traefik, Podman/systemd und GitHub Actions mit einem Pull vom Host. Keine CI-SSH-Zugangsdaten. Falls authentik neu aufgesetzt wird, getrennte PostgreSQL-Instanz und getrennte Backups vorsehen. Der Portal-User ist kein DB-Superuser.
+
+## Erstinstallation und Betrieb
+
+Unter `/srv/apps/ard-toolbox` als Mitglied von `app-deploy` zunächst `src/` mit einem geprüften Checkout befüllen. Den Checkout aus einem sauberen Git-Archiv oder direkt aus dem Fork übernehmen, niemals mit lokalen Geheimnissen oder Build-Artefakten. Danach `src/deploy/hetzner/ops/install.sh` ausführen. Pfade sind absichtlich fest für diese Installation. Runtime-Konfiguration, Daten und Backups liegen getrennt vom Quellbaum und sind nur für das Dienstkonto lesbar. Podman nutzt eine interne DB-Bridge für `10.89.0.10` und eine separate Egress-Bridge fürs Gateway. Den DB-Subnetzbereich bei einer Neuinstallation auf Kollisionen prüfen. Podman 4.9/CNI auf diesem Host bietet kein internes DNS, deshalb ist die DB-IP fest.
+
+```sh
+systemctl --user status ard-toolbox.service ard-toolbox-db.service
+curl -fsS http://127.0.0.1:18442/health
+curl -sS -o /dev/null -w '%{http_code}\n' -H 'Host: ard.jpigla.de' http://127.0.0.1:18442/
+journalctl --user -u ard-toolbox.service -u ard-toolbox-db.service
+```
+
+Ohne OIDC liefert die Toolbox 503. `/health` prüft den Datenbankzugriff und meldet den Konfigurationszustand von OIDC, prüft aber keine IdP-Erreichbarkeit und keinen Login. OIDC-Callbacks und Query-Strings mit Autorisierungscodes nicht in Proxy-Logs übernehmen.
+
+### Einmalig durch Administration einzurichten
+
+1. **Traefik und DNS.** A-Record für `ard.jpigla.de` zeigt bereits auf den Server. Traefik läuft als root im System-Docker, `ki-agent` hat keinen Zugriff auf den Socket. Der Host liefert am bestehenden TLS-Proxy 404. Im vorhandenen File-Provider (ggf. zuerst einen überwachten Konfigurationsordner in Traefik einbinden) einen exakten TLS-Router mit dem bestehenden Zertifikatsresolver auf das Gateway anlegen. Den originalen Host-Header durchreichen. Vorlage in `ops/traefik.example.yml`. Keine pauschale Pfadregel und kein Router auf eine App direkt. Login-Endpunkte am Proxy pro Quell-IP begrenzen und Authentik- sowie Gateway-Ausfälle überwachen.
+2. **Verbindung von System-Docker zu Loopback.** Traefiks `127.0.0.1` ist im Docker-Netz nicht der Host. Bei Bridge-Betrieb einen Host-Relay im Administrator-Kontext bereitstellen, etwa `systemd-socket-proxyd`, mit `ListenStream=<Traefik-Docker-Bridge-Gateway>:18443` und Ziel `127.0.0.1:18442`. Firewall auf den Traefik-Container bzw. ein dediziertes Proxy-Netz beschränken, keinen öffentlichen Listener hinzufügen. Die Bridge-Adresse und den TLS-Resolver aus der laufenden Traefik-Konfiguration übernehmen. Aus dem Traefik-Netz den Relay testen. Wenn Traefik bereits im Host-Netz läuft, stattdessen `http://127.0.0.1:18442` direkt verwenden. Traefiks Docker-Netzmodus vor einer Änderung prüfen und bestehende Router unangetastet lassen.
+3. **authentik.** Eine vorhandene Instanz nutzen oder einen separaten Dienst mit eigener DB und eigener HTTPS-Adresse bereitstellen. Einen vertraulichen OAuth2/OIDC-Provider mit anwendungsspezifischem Issuer, RS256-Signaturschlüssel, MFA-Policy und Scopes `openid profile email` konfigurieren. Nur Identitätsquellen zulassen, für die die Instanz `email_verified=true` zuverlässig bestätigen kann. Die exakten HTTPS-Callbacks `https://ard.jpigla.de/_ard/callback` und später `https://<app>.ard.jpigla.de/_ard/callback` pro App hinzufügen. Keine Wildcard für Redirect-URIs. Den exakten `issuer` aus Discovery (inklusive eines etwaigen abschließenden Slashs) und die Client-ID in `config/gateway.env` ergänzen. Das Client-Secret ausschließlich in `config/gateway/oidc-secret` mit Modus 0600 hinterlegen. Gateway neu starten.
+4. **Zugang einrichten.** Die unveränderliche `sub` aus der vertrauenswürdigen authentik-Konfiguration entnehmen. Einen unveränderlichen Subject-Modus wählen und nicht nach Start wechseln. E-Mail ist kein Berechtigungsschlüssel. Enrollment per kontrollierter lokaler SQL-Verbindung. Keine öffentliche Selbstregistrierung. Tests mit berechtigtem und unberechtigtem Konto durchführen. Wenn keine Instanz existiert, sind deren Setup, MFA und echter Login eigene ausstehende Betriebsschritte.
+
+```sh
+podman exec -it ard-toolbox-db psql -U postgres -d portal -v ON_ERROR_STOP=1
+```
+
+```sql
+-- Werte vor Ort aus der vertrauenswürdigen Provider-Konfiguration übernehmen.
+\set iss 'https://id.example.invalid/application/o/ard/'
+\set sub 'stable-oidc-subject'
+INSERT INTO members (issuer, subject) VALUES (:'iss', :'sub');
+INSERT INTO app_grants VALUES ('probe', :'iss', :'sub');
+-- Alternativ: group_members (issuer, subject, group_name) und
+-- group_grants (app_id, group_name) befüllen.
+DELETE FROM app_grants WHERE app_id='probe' AND issuer=:'iss' AND subject=:'sub';
+-- Bei vollständiger Sperre auch Sitzungen löschen, damit eine
+-- versehentliche spätere Reaktivierung sie nicht wieder gültig macht.
+BEGIN;
+UPDATE members SET enabled=false WHERE issuer=:'iss' AND subject=:'sub';
+DELETE FROM sessions WHERE issuer=:'iss' AND subject=:'sub';
+COMMIT;
+```
+
+### Eine App anschließen
+
+Die App unter `/srv/apps/<app-name>` mit eigener Persistenz und eigenem systemd-Benutzerdienst bereitstellen. Für den Gateway-Verkehr ein neues internes Netz `ard-app-<id>` mit kollisionsfreiem Subnetz anlegen und dort eine feste private IPv4-Adresse (RFC 1918) vergeben. Container ohne zusätzliche Privilegien betreiben, für einfache Dienste alle Linux-Capabilities abwerfen. Das Backend nicht veröffentlichen und nicht an das Portal-DB-Netz oder Netze anderer Apps hängen. Lokale App-DB und Egress getrennt planen. `config/app-networks` um den Netznamen ergänzen und in `config/gateway/apps.json` einen Eintrag der Form `[{"id":"probe","name":"Identitätstest","target":"http://10.89.20.2:8080"}]` anlegen. Pro App-Host DNS, exakten HTTPS-Router mit demselben Gateway-Ziel und exakten OIDC-Callback registrieren. Die App prüft `x-everyapp-identity` gegen den öffentlichen Schlüssel, Issuer `https://ard.jpigla.de` und Audience `every-ard-<id>`. Nur die Verifikationsschlüssel an die App geben.
+
+Das Beispiel `dist/probe.mjs` im OCI-Image macht diese Prüfung und braucht nur `PORTAL_HOST` sowie den öffentlichen Schlüssel in `/run/probe/identity-public.pem`. Es veröffentlicht selbst keinen Port. Eine unverifizierte direkte HTTP-Anfrage muss 401 liefern. Gateway-Tokens, Benutzer-Cookies und fremde Trust-Header werden nicht weitergegeben. Der Proxy akzeptiert keine Upgrades und entfernt App-Cookies und CORS-Antworten. Apps mit eigenen Cookie-Sitzungen, OAuth-Redirects oder WebSockets benötigen vor Freigabe eine gesonderte Integrationslösung. Sichere HTTP-Methoden dürfen keine Schreiboperation auslösen. Rechteentzug greift beim nächsten zugelassenen Request, nicht rückwirkend bei bereits laufenden Anfragen.
+
+### Deployment und Rückweg
+
+Die [Workflow-Datei](../../.github/workflows/hetzner.yml) baut und testet den Port und veröffentlicht ausschließlich nach grüner Prüfung einen `main`-Stand im Fork als GHCR-Image (`main` und Commit-SHA). GitHub Actions für den Fork aktivieren und das Paket mit dem Fork verbinden. Paket entweder öffentlich für anonymen Pull oder mit einem nur lesenden, ausschließlich lokal hinterlegten GHCR-Zugang betreiben. Geschützten `main` mit benötigten Checks verwenden. Auf dem Host den Pull und den Rollback einmal manuell verifizieren, erst dann `config/enable-auto-deploy` mit nichtleerem Inhalt anlegen und `systemctl --user enable --now ard-toolbox-refresh.timer` ausführen. Ein Rollout verlangt ein verschlüsseltes Vorab-Backup. Bei fehlerhaftem HTTP-Smokecheck taggt das Script das alte Image zurück. Änderungen an Units, Ops-Skripten oder PG-Image separat aus geprüftem Checkout übernehmen und `daemon-reload` durchführen.
+
+Migrationen sind additiv, transaktional und mit Prüfsummen erfasst. Alte und neue Images müssen während des Rollback-Fensters beide mit der migrierten DB arbeiten können. Destruktive Änderungen benötigen ein separates Verfahren. Die automatische Rückkehr zum alten Image setzt die DB nicht zurück.
+
+### Backups und Wiederherstellung
+
+Die Administration hinterlegt einen produktiven öffentlichen age-Empfänger in `config/age-recipients`; der private Schlüssel bleibt außerhalb des Servers. `systemctl --user start ard-toolbox-backup.service` einmal prüfen, dann `systemctl --user enable --now ard-toolbox-backup.timer`. Das Script verschlüsselt DB-Dump und Betriebsdateien direkt im Stream und veröffentlicht den Sicherungssatz erst nach Erfolg. Betriebsdateien enthalten Secrets, deshalb auch das Konfigurationsarchiv nur verschlüsselt kopieren.
+
+Sicherungssätze off-host replizieren und Probe-Restores einplanen. Vor Produktivbetrieb Ziel, Aufbewahrung, Quota und Alarm bei fehlendem Backup festlegen, beispielsweise 14 Tages- und 8 Wochensätze extern mit einer auf den Zielpfad eingeschränkten Identität. Keine Auto-Löschung ohne bestätigte externe Kopie. Separate Backups je authentik- und App-Datenbank sind nötig.
+
+Für die Probe auf einem isolierten Wiederherstellungssystem mit angelegter Portalrolle `ops/restore-db.sh <portal.dump.age> <age-identity> portal_restore_drill` aufrufen. Das Script erstellt ausschließlich eine neue DB und löscht daraus wiederhergestellte Browser-Sitzungen sowie alte Login-Transaktionen. Konfiguration mit `age -d -i <age-identity> config.tar.age | tar -xf - -C <geschütztes Testverzeichnis>` wiederherstellen, Dateirechte prüfen und Version, ACLs und Anmeldung in einer isolierten Installation validieren. Erst nach fachlicher Freigabe und gesichertem Vorzustand die geprüfte DB kontrolliert auf die Produktivrolle umschalten. Den Testschlüssel nach dem Drill sicher entfernen, den produktiven Schlüssel getrennt aufbewahren. Alte Backups können bereits entzogene Rechte enthalten. Bei einem Produktiv-Restore seit dem Backup vorgenommene Sperren und Freigabeänderungen vor Wiederöffnung nachziehen.
+
+## Prüfen
+
+- Lokal mit Node 22 und einer Wegwerf-PostgreSQL-Instanz `ARD_TEST_DATABASE_URL` setzen und in `deploy/hetzner` `npm ci && npm test` ausführen. Für den Browsertest zusätzlich `npx playwright install chromium && npx playwright test` ausführen. Der Test-IdP stellt signierte Fixture-Tokens aus. Die Tests ersetzen keinen Abnahmelauf mit echtem authentik.
+- Vor öffentlicher Freigabe den echten Anmeldungsvorgang über HTTPS, ein Konto ohne Freigabe, aktiven Rechteentzug und einen direkten Backend-Aufruf prüfen. Danach den ersten GHCR-Rollout und einen Restore vom externen Backupziel testen. OpenSEO gehört nicht in diese Abnahme.
+
+Primärquellen zur Implementierung und zum Betrieb: [EveryApp-Sicherheitsgrenzen](../../docs/security.md), [authentik OAuth2/OIDC](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/), [Traefik HTTP-Dienste](https://doc.traefik.io/traefik/reference/routing-configuration/http/load-balancing/service/).

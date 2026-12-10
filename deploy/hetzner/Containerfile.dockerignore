@@ -1,0 +1,16 @@
+**
+!deploy/
+!deploy/hetzner/
+!deploy/hetzner/package*.json
+!deploy/hetzner/build.mjs
+!deploy/hetzner/src/
+!deploy/hetzner/src/**
+!deploy/hetzner/db/
+!deploy/hetzner/db/**
+!packages/
+!packages/sdk/
+!packages/sdk/src/
+!packages/sdk/src/**
+!packages/perimeter/
+!packages/perimeter/src/
+!packages/perimeter/src/**

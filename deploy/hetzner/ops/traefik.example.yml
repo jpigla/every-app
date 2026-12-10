@@ -1,0 +1,17 @@
+# Admin template for the EXISTING Traefik file provider. Replace bridge
+# address and resolver with the actual admin-controlled relay and resolver.
+http:
+  routers:
+    ard-toolbox:
+      entryPoints:
+        - websecure
+      rule: "Host(`ard.jpigla.de`)"
+      service: ard-toolbox-loopback
+      tls:
+        certResolver: existing-resolver
+  services:
+    ard-toolbox-loopback:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://192.0.2.10:18443"

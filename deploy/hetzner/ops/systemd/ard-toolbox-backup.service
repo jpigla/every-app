@@ -1,0 +1,8 @@
+[Unit]
+Description=Encrypted ARD Toolbox backup
+After=ard-toolbox-db.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/apps/ard-toolbox
+ExecStart=/srv/apps/ard-toolbox/src/deploy/hetzner/ops/backup.sh
