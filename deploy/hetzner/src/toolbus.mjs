@@ -79,10 +79,12 @@ export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, forward
     audit,
   });
   return {
-    mayConnect: async (member, connection) => (await allowedApps(member, connection)).length > 0,
+    mayConnect: async (member, connection) =>
+      ["owner", "admin"].includes(await db.workspaceRole(member, connection)) || (await allowedApps(member, connection)).length > 0,
     async serve(request, member) {
       const entries = await allowedApps(member);
-      if (!entries.length) return new Response(null, { status: 403 });
+      const orgRole = await db.workspaceRole(member);
+      if (!orgRole || (!entries.length && orgRole === "member")) return new Response(null, { status: 403 });
       const results = await Promise.all(entries.map(async (app) => {
         const catalog = await snapshot(app);
         return catalog && { ...catalog, appRole: await appRole(member, app) };
@@ -93,7 +95,7 @@ export function createWorkspaceToolBus({ key, issuer, apps, db, appRole, forward
       const principal = {
         userId: member.subject, email: member.email, organizationId: "ard",
         organizationName: "ARD SEO-Toolbox",
-        orgRole: await db.isWorkspaceAdmin(member) ? "admin" : "member", appScope: "all",
+        orgRole, appScope: "all",
         credential: { kind: "oauth", id: member.client_id },
         access: member.scope === "mcp:read" ? "read" : "write",
       };

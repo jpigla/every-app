@@ -6,6 +6,8 @@ set -euo pipefail
 usage() {
   cat >&2 <<'HELP'
 workspace-admin.sh status
+workspace-admin.sh owner-bootstrap <issuer> <subject>
+workspace-admin.sh usage-reconcile <issuer> openseo <YYYY-MM> <verified-extra-USD-micros>
 workspace-admin.sh member-add|member-enable|member-disable <issuer> <subject>
 workspace-admin.sh app-grant|app-revoke <issuer> <subject> <app-id>
 workspace-admin.sh group-add|group-remove <issuer> <subject> <group>
@@ -29,6 +31,25 @@ SELECT issuer, subject, group_name FROM group_members ORDER BY issuer,subject,gr
 SELECT group_name, app_id FROM group_grants ORDER BY group_name,app_id;
 SQL
     ;;
+  owner-bootstrap)
+    [[ $# == 3 ]] && member "$2" "$3" || usage
+    result=$(sql -qAt -v issuer="$2" -v subject="$3" <<'SQL'
+SELECT bootstrap_workspace_owner(:'issuer', :'subject');
+SQL
+)
+    [[ "$result" == t ]] || { echo "An active owner already exists or member is inactive or unknown" >&2; exit 1; }
+    printf 'Workspace owner bootstrapped
+'
+    ;;
+  usage-reconcile)
+    [[ $# == 5 ]] && member "$2" "$3" && [[ "$3" == openseo && "$4" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ && "$5" =~ ^[0-9]{1,13}$ ]] || usage
+    result=$(sql -qAt -v issuer="$2" -v app="$3" -v month="$4" -v micros="$5" <<'SQL'
+SELECT reconcile_workspace_provider_usage(:'issuer', :'app', :'month', :'micros');
+SQL
+)
+    [[ "$result" == t ]] || { echo "Invalid adjustment or provider call still in progress" >&2; exit 1; }
+    printf '%s\n' 'Provider usage reconciled'
+    ;;
   member-add|member-enable|member-disable)
     [[ $# == 3 ]] && member "$2" "$3" || usage
     if [[ "$action" == member-add ]]; then
@@ -38,10 +59,16 @@ SQL
     else
       [[ "$action" == member-enable ]] && enabled=true || enabled=false
       result=$(sql -qAt -v issuer="$2" -v subject="$3" -v enabled="$enabled" <<'SQL'
-UPDATE members SET enabled=:'enabled' WHERE issuer=:'issuer' AND subject=:'subject' RETURNING enabled;
+BEGIN;
+SELECT pg_advisory_xact_lock(704289330543) AS lock \gset
+UPDATE members m SET enabled=:'enabled' WHERE issuer=:'issuer' AND subject=:'subject'
+  AND (:'enabled'::boolean OR NOT EXISTS (
+    SELECT 1 FROM group_members g WHERE (g.issuer,g.subject)=(m.issuer,m.subject) AND g.group_name='workspace-owner'
+  )) RETURNING enabled;
+COMMIT;
 SQL
 )
-      [[ "$result" == t || "$result" == f ]] || { echo "Member not found" >&2; exit 1; }
+      [[ "$result" == t || "$result" == f ]] || { echo "Member not found or an active owner must hand off before deactivation" >&2; exit 1; }
       printf 'Member enabled: %s\n' "$enabled"
     fi
     ;;
@@ -59,11 +86,13 @@ DELETE FROM app_grants WHERE app_id=:'id' AND issuer=:'issuer' AND subject=:'sub
 SQL
         ;;
       group-add)
+        [[ "$4" != workspace-owner ]] || usage
         sql -v issuer="$2" -v subject="$3" -v id="$4" <<'SQL'
 INSERT INTO group_members VALUES (:'issuer', :'subject', :'id') ON CONFLICT DO NOTHING;
 SQL
         ;;
       group-remove)
+        [[ "$4" != workspace-owner ]] || usage
         sql -v issuer="$2" -v subject="$3" -v id="$4" <<'SQL'
 DELETE FROM group_members WHERE group_name=:'id' AND issuer=:'issuer' AND subject=:'subject';
 SQL

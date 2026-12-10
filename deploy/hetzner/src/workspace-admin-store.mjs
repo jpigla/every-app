@@ -1,3 +1,6 @@
+import { WORKSPACE_LOCK } from "./workspace-policy.mjs";
+import { writeBudget } from "./provider-budget.mjs";
+import { makeInvite } from "./workspace-invites.mjs";
 import { randomUUID } from "node:crypto";
 
 export class WorkspaceRefusal extends Error {}
@@ -127,13 +130,13 @@ export function workspaceAdminStore(pool) {
       const db = await pool.connect();
       try {
         await db.query("BEGIN");
-        await db.query("SELECT pg_advisory_xact_lock(704289330543)");
+        await db.query("SELECT pg_advisory_xact_lock($1)", [WORKSPACE_LOCK]);
         const target = user ? (await findMember(db, issuer, user))?.subject : subject;
         if (!target) refuse("Unknown or ambiguous workspace member.");
         const needsAdmin = target !== subject || Boolean(user);
         const actor = await db.query(`SELECT 1 FROM members WHERE issuer=$1 AND subject=$2 AND enabled FOR UPDATE`, [issuer, subject]);
         if (!actor.rowCount || (needsAdmin && !(await db.query(`SELECT 1 FROM group_members
-          WHERE issuer=$1 AND subject=$2 AND group_name='workspace-admin' FOR SHARE`, [issuer, subject])).rowCount)) {
+          WHERE issuer=$1 AND subject=$2 AND group_name IN ('workspace-admin','workspace-owner') FOR SHARE`, [issuer, subject])).rowCount)) {
           refuse("Workspace access denied.");
         }
         if (target !== subject) await db.query("SELECT 1 FROM members WHERE issuer=$1 AND subject=$2 FOR UPDATE", [issuer, target]);
@@ -155,10 +158,12 @@ export function workspaceAdminStore(pool) {
       let target;
       try {
         await db.query("BEGIN");
-        await db.query("SELECT pg_advisory_xact_lock(704289330543)");
-        const admin = await db.query(`SELECT 1 FROM members m JOIN group_members gm USING (issuer,subject)
-          WHERE issuer=$1 AND subject=$2 AND m.enabled AND gm.group_name='workspace-admin' FOR SHARE OF m,gm`, [issuer, subject]);
-        if (!admin.rowCount) refuse("Workspace access denied.");
+        await db.query("SELECT pg_advisory_xact_lock($1)", [WORKSPACE_LOCK]);
+        const actor = await db.query(`SELECT gm.group_name FROM members m JOIN group_members gm USING (issuer,subject)
+          WHERE issuer=$1 AND subject=$2 AND m.enabled AND gm.group_name IN ('workspace-admin','workspace-owner')
+          FOR SHARE OF m,gm`, [issuer, subject]);
+        if (!actor.rowCount) refuse("Workspace access denied.");
+        const owner = actor.rows.some(({ group_name }) => group_name === "workspace-owner");
         const resolveUser = async (ref) => {
           const user = await findMember(db, issuer, ref);
           if (!user) refuse("Unknown or ambiguous workspace member.");
@@ -168,7 +173,26 @@ export function workspaceAdminStore(pool) {
           if (!knownApps.includes(id)) refuse("Unknown workspace app.");
           return id;
         };
-        if (action === "app_access_set") {
+        let result;
+        if (action === "app_cap" || action === "cap_default") {
+          target = action === "app_cap" ? resolveApp(args.app) : "";
+          if (target && target !== "openseo") refuse("This app does not use a metered provider on this gateway.");
+          result = await writeBudget(db,issuer,target,args);
+          if (!result) refuse("Invalid cap. Supply whole cents, null or an explicit app override.");
+        } else if (action === "invite") {
+          const role = args.role ?? "member";
+          if (role === "admin" && !owner) refuse("Only an owner can invite an admin.");
+          const invitation = await makeInvite(db, member, args.email, role);
+          if (!invitation) refuse("Invalid email, conflicting invitation or member, or invitation limit reached.");
+          target = invitation.id;
+          result = { invitation, mailed: false };
+        } else if (action === "uninvite") {
+          const removed = await db.query(`DELETE FROM workspace_invites
+            WHERE issuer=$1 AND (id::text=$2 OR email=lower($2)) AND ($3 OR role='member') RETURNING id`,
+          [issuer, args.invitation, owner]);
+          if (!removed.rowCount) refuse("Invitation not found or not permitted.");
+          target = removed.rows[0].id;
+        } else if (action === "app_access_set") {
           target = resolveApp(args.app);
           const change = await listChange(args, "users", resolveUser);
           if (change.replace) await db.query("DELETE FROM app_grants WHERE issuer=$1 AND app_id=$2", [issuer, target]);
@@ -176,14 +200,25 @@ export function workspaceAdminStore(pool) {
             [issuer, target, change.remove]);
           await db.query("INSERT INTO app_grants SELECT $2,$1,unnest($3::text[]) ON CONFLICT DO NOTHING",
             [issuer, target, change.add]);
-        } else if (action === "deactivate" || action === "reactivate" || action === "remove") {
+        } else if (action === "deactivate" || action === "reactivate" || action === "remove" || action === "role") {
           target = await resolveUser(args.user);
           if (target === subject) refuse("Cannot manage your own membership.");
-          await db.query("SELECT 1 FROM members WHERE issuer=$1 AND subject=$2 FOR UPDATE", [issuer, target]);
-          const privileged = await db.query(`SELECT 1 FROM group_members
-            WHERE issuer=$1 AND subject=$2 AND group_name='workspace-admin'`, [issuer, target]);
-          if (privileged.rowCount) refuse("Operator-managed admins cannot be changed here.");
-          if (action === "remove" && args.confirm === true) {
+          const locked = await db.query("SELECT enabled FROM members WHERE issuer=$1 AND subject=$2 FOR UPDATE", [issuer, target]);
+          if (!locked.rowCount) refuse("Unknown workspace member.");
+          const roles = (await db.query(`SELECT group_name FROM group_members
+            WHERE issuer=$1 AND subject=$2 AND group_name IN ('workspace-admin','workspace-owner') FOR UPDATE`, [issuer, target])).rows;
+          if ((roles.length && !owner) || (action === "deactivate" &&
+              roles.some(({ group_name }) => group_name === "workspace-owner"))) refuse("Privileged membership cannot be changed here.");
+          if (action === "role") {
+            if (!owner || !locked.rows[0].enabled || !["owner","admin","member"].includes(args.role)) {
+              refuse("Only an owner can change an active member's role.");
+            }
+            await db.query(`DELETE FROM group_members WHERE issuer=$1 AND subject=$2
+              AND group_name IN ('workspace-admin','workspace-owner')`, [issuer,target]);
+            if (args.role !== "member") await db.query("INSERT INTO group_members VALUES ($1,$2,$3)",
+              [issuer,target,"workspace-" + args.role]);
+            await db.query("SELECT purge_workspace_member_credentials($1,$2)", [issuer,target]);
+          } else if (action === "remove" && args.confirm === true) {
             await db.query("DELETE FROM members WHERE issuer=$1 AND subject=$2", [issuer, target]);
           } else if (action === "deactivate" || action === "reactivate") {
             await db.query("UPDATE members SET enabled=$3 WHERE issuer=$1 AND subject=$2", [issuer, target, action === "reactivate"]);
@@ -197,7 +232,7 @@ export function workspaceAdminStore(pool) {
             UNION SELECT 1 FROM group_grants WHERE lower(group_name)=lower($1)
             UNION SELECT 1 FROM workspace_groups WHERE issuer=$2 AND lower(name)=lower($1) AND id<>$3`,
           [name, issuer, old?.id ?? ""]);
-          if (occupied.rowCount || ["workspace-admin", "openseo-admin"].includes(name.toLowerCase())) refuse("Group name is already in use.");
+          if (occupied.rowCount || ["workspace-admin", "workspace-owner", "openseo-admin"].includes(name.toLowerCase())) refuse("Group name is already in use.");
           target = old?.id ?? "grp_" + randomUUID();
           await db.query(`INSERT INTO workspace_groups VALUES ($1,$2,$3,$4)
             ON CONFLICT (id) DO UPDATE SET name=excluded.name,description=excluded.description`,
@@ -224,7 +259,7 @@ export function workspaceAdminStore(pool) {
         }
         await auditWrite(db, member, "workspace." + action, target);
         await db.query("COMMIT");
-        return { changed: true, id: target };
+        return result ?? { changed: true, id: target };
       } catch (error) {
         await db.query("ROLLBACK");
         throw error;

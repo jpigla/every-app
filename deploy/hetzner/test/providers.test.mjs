@@ -136,3 +136,63 @@ test("the broker cannot reopen account-wide DataForSEO routes", async () => {
   ]) assert.equal((await proxy(makeRequest(path, { method: "GET" }))).status, 403);
   assert.equal(calls.length, 0);
 });
+
+test("the proxy settles a reported cost before admitting the next call", async () => {
+  let total = 0, upstreamCalls = 0;
+  const proxy = createProviderProxy({
+    values: { token, DATAFORSEO_API_KEY: "fixture:secret" }, issuer, audience,
+    admitProvider: async (id, subject) => {
+      assert.equal(id, "dataforseo");
+      assert.equal(subject, null);
+      if (total >= 10_000) return { denied: "app_monthly_cap_exceeded" };
+      return { finish: async (micros) => { total += micros; } };
+    },
+    fetchUpstream: async () => {
+      upstreamCalls++;
+      return Response.json({ cost: 0.02, tasks: [] });
+    },
+  });
+  const first = await proxy(makeRequest(dataPath));
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), { cost: 0.02, tasks: [] });
+  assert.equal(total, 20_000);
+  const denied = await proxy(makeRequest(dataPath));
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get("x-everyapp-error"), "app_monthly_cap_exceeded");
+  assert.equal(upstreamCalls, 1);
+});
+
+test("failed settlement retries accounting without replaying a charged, bodyless provider response", async () => {
+  const prices = [];
+  let upstreamCalls = 0;
+  const proxy = createProviderProxy({
+    values: { token, TREG_API_TOKEN: "fixture:token" }, issuer, audience,
+    admitProvider: async () => ({ finish: async (micros) => {
+      prices.push(micros);
+      if (prices.length === 1) throw new Error("temporary fixture error");
+    } }),
+    fetchUpstream: async () => {
+      upstreamCalls++;
+      return new Response(null, { status: 429, headers: { "x-treg-cost-micro": "8100" } });
+    },
+  });
+  const result = await proxy(makeRequest("/api/integrations/treg/treg.to/call/dataforseo/v3/keywords_data/google_ads/search_volume/live"));
+  assert.equal(result.status, 429);
+  assert.deepEqual(prices, [8100,8100]);
+  assert.equal(upstreamCalls, 1);
+});
+
+test("canceling a streaming response records an unknown charge if usage never arrived", async () => {
+  const prices = [];
+  const proxy = createProviderProxy({
+    values: { token, OPENROUTER_API_KEY: "fixture-token" }, issuer, audience,
+    admitProvider: async () => ({ finish: async (micros) => { prices.push(micros); } }),
+    fetchUpstream: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(Buffer.from('data: {"choices":[]}\n\n')); },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const result = await proxy(makeRequest(modelsPath));
+  assert.equal(result.status, 200);
+  await result.body.cancel();
+  assert.deepEqual(prices, [null]);
+});

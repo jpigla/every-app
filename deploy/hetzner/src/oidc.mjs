@@ -1,3 +1,4 @@
+import { hash } from "./store.mjs";
 import * as oidc from "openid-client";
 import { randomBytes } from "node:crypto";
 
@@ -43,11 +44,11 @@ export function createOidc(settings, db, discover = oidc.discovery) {
   }
 
   return {
-    async login(origin, returnTo) {
+    async login(origin, returnTo, invitationHash) {
       const config = await configuration();
       const state = random(), browser = random(), verifier = oidc.randomPKCECodeVerifier(), nonce = random();
       const challenge = await oidc.calculatePKCECodeChallenge(verifier);
-      await db.beginLogin(state, browser, new URL(origin).host, verifier, nonce, safeReturn(origin, returnTo));
+      await db.beginLogin(state, browser, new URL(origin).host, verifier, nonce, safeReturn(origin, returnTo), invitationHash);
       const authorization = oidc.buildAuthorizationUrl(config, {
         redirect_uri: origin + CALLBACK, scope: "openid profile email", state, nonce,
         code_challenge_method: "S256", code_challenge: challenge,
@@ -83,7 +84,11 @@ export function createOidc(settings, db, discover = oidc.discovery) {
         return new Response("Verifizierte E-Mail-Adresse erforderlich", { status: 403 });
       }
       const session = random();
-      if (!await db.openSession(session, claims.iss, claims.sub, claims.email, url.host)) {
+      const opened = attempt.invitation_hash
+        ? await db.invites.claim({ issuer: claims.iss, subject: claims.sub, email: claims.email },
+          attempt.invitation_hash, hash(session), url.host)
+        : await db.openSession(session, claims.iss, claims.sub, claims.email, url.host);
+      if (!opened) {
         return new Response("Keine Freigabe für das Portal", { status: 403 });
       }
       const headers = new Headers({ location: safeReturn(url.origin, attempt.return_to) });

@@ -1,3 +1,4 @@
+import { INVITE_PATH, invitePage } from "./workspace-invites.mjs";
 import http from "node:http";
 import { isIPv4 } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -63,7 +64,7 @@ function portal(apps, oauth) {
   return new Response(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>ARD SEO-Toolbox</title><h1>ARD SEO-Toolbox</h1>
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
-<p><a href="/_ard/tokens">Persönliche Zugriffstoken</a></p>
+<p><a href="/_ard/tokens">Persönliche Zugriffstoken</a> · <a href="/_ard/invite">Einladungen</a></p>
 ${oauth ? '<p><a href="/_ard/mcp-connections">MCP-Verbindungen</a></p>' : ""}
 ${apps.some((app) => app.appId === OPENSEO_ID) ? '<p><a href="/_ard/openseo-mcp">OpenSEO MCP</a></p>' : ""}
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
@@ -182,6 +183,7 @@ export function application({ baseHost, apps, settings, key, db, mcpClients, pro
     } : null,
     listTransferMembers: transferEnabled ? () => db.openseoTransferMembers(settings.issuer) : null,
     fetchUpstream,
+    admitProvider: (id, subject) => db.usage.admit(settings.issuer, OPENSEO_ID, id, subject),
   }) : null;
   const appRole = async (member, app) => {
     const elevated = app.appId === OPENSEO_ID
@@ -273,6 +275,9 @@ export function application({ baseHost, apps, settings, key, db, mcpClients, pro
     }
     if (!provider) return new Response("OIDC ist noch nicht eingerichtet", { status: 503 });
 
+    if (isPortal && url.pathname === INVITE_PATH) return invitePage(request, {
+      provider, db, oidcIssuer: settings.issuer, member: await db.session(readCookie(request), host, settings.issuer),
+    });
     if (url.pathname === "/_ard/login" && request.method === "GET") {
       return provider.login(url.origin, url.searchParams.get("return_to"));
     }

@@ -1,3 +1,5 @@
+import { usageStore } from "./provider-budget.mjs";
+import { inviteStore } from "./workspace-invites.mjs";
 import { workspaceAdminStore } from "./workspace-admin-store.mjs";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
@@ -44,10 +46,13 @@ const workspaceGroupRows = `SELECT id, name, description FROM workspace_groups W
 export function store(pool) {
   return {
     admin: workspaceAdminStore(pool),
+    invites: inviteStore(pool),
+    usage: usageStore(pool),
     async health() {
       await pool.query("SELECT 1 FROM portal_migrations LIMIT 1");
     },
     async prune() {
+      await pool.query("DELETE FROM workspace_provider_inflight WHERE month < to_char((now() AT TIME ZONE 'UTC') - interval '90 days','YYYY-MM')");
       await pool.query(`DELETE FROM workspace_admin_audit
         WHERE at_ms < extract(epoch FROM now() - interval '90 days') * 1000`);
       await pool.query("DELETE FROM openseo_mcp_tokens WHERE expires_at <= now()");
@@ -184,15 +189,15 @@ export function store(pool) {
       return (await pool.query(`UPDATE personal_tokens SET revoked_at=coalesce(revoked_at,now())
         WHERE issuer=$1 AND subject=$2 AND id=$3`, [issuer, subject, id])).rowCount > 0;
     },
-    async beginLogin(state, browser, host, verifier, nonce, returnTo) {
+    async beginLogin(state, browser, host, verifier, nonce, returnTo, invitationHash) {
       await pool.query(`INSERT INTO login_attempts
-        (state_hash, browser_hash, host, verifier, nonce, return_to)
-        VALUES ($1, $2, $3, $4, $5, $6)`, [hash(state), hash(browser), host, verifier, nonce, returnTo]);
+        (state_hash, browser_hash, host, verifier, nonce, return_to, invitation_hash)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)`, [hash(state), hash(browser), host, verifier, nonce, returnTo, invitationHash]);
     },
     async consumeLogin(state, browser, host) {
       return (await pool.query(`DELETE FROM login_attempts
         WHERE state_hash=$1 AND browser_hash=$2 AND host=$3 AND expires_at > now()
-        RETURNING verifier, nonce, return_to`, [hash(state), hash(browser), host])).rows[0];
+        RETURNING verifier, nonce, return_to, invitation_hash`, [hash(state), hash(browser), host])).rows[0];
     },
     async openSession(token, issuer, subject, email, host) {
       return (await pool.query(`WITH verified AS (
@@ -234,21 +239,29 @@ export function store(pool) {
         WHERE m.issuer=$1 AND m.subject=$2 AND m.enabled AND g.group_name=$3) AS allowed`,
       [issuer, subject, group])).rows[0].allowed;
     },
-    async isWorkspaceAdmin({ issuer, subject }) {
-      return (await pool.query(`SELECT EXISTS (SELECT 1 FROM members m JOIN group_members g USING (issuer,subject)
-        WHERE m.issuer=$1 AND m.subject=$2 AND m.enabled AND g.group_name='workspace-admin') AS allowed`,
-      [issuer, subject])).rows[0].allowed;
+    async workspaceRole({ issuer, subject }, connection = pool) {
+      return (await connection.query(`SELECT CASE
+        WHEN bool_or(g.group_name='workspace-owner') THEN 'owner'
+        WHEN bool_or(g.group_name='workspace-admin') THEN 'admin'
+        ELSE 'member' END AS role
+        FROM members m LEFT JOIN group_members g USING (issuer,subject)
+        WHERE m.issuer=$1 AND m.subject=$2 AND m.enabled GROUP BY m.subject`, [issuer,subject])).rows[0]?.role;
+    },
+    async isWorkspaceAdmin(member) {
+      return ["owner","admin"].includes(await this.workspaceRole(member));
     },
     async workspaceCounts(issuer) {
       return (await pool.query(`SELECT
         (SELECT count(*)::int FROM members WHERE issuer=$1) AS members,
+        (SELECT count(*)::int FROM workspace_invites WHERE issuer=$1 AND expires_at>now()) AS "pendingInvitations",
         (SELECT count(*)::int FROM (${workspaceGroupRows}) groups) AS groups`, [issuer])).rows[0];
     },
     async workspaceMembers(issuer) {
-      return (await pool.query(`SELECT m.subject AS id, m.verified_email AS email, NOT m.enabled AS deactivated,
-        CASE WHEN g.subject IS NOT NULL THEN 'admin' ELSE 'member' END AS role
-        FROM members m LEFT JOIN group_members g ON g.issuer=m.issuer AND g.subject=m.subject AND g.group_name='workspace-admin'
-        WHERE m.issuer=$1 ORDER BY m.subject LIMIT 250`, [issuer])).rows;
+      return (await pool.query(`SELECT m.subject AS id,m.verified_email AS email,NOT m.enabled AS deactivated,
+        CASE WHEN bool_or(g.group_name='workspace-owner') THEN 'owner'
+          WHEN bool_or(g.group_name='workspace-admin') THEN 'admin' ELSE 'member' END AS role
+        FROM members m LEFT JOIN group_members g USING(issuer,subject)
+        WHERE m.issuer=$1 GROUP BY m.issuer,m.subject ORDER BY m.subject LIMIT 250`, [issuer])).rows;
     },
     async workspaceGroups(issuer) {
       return (await pool.query(`WITH workspace AS (${workspaceGroupRows}) SELECT id,name,description,

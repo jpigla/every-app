@@ -32,10 +32,10 @@ export function workspaceTools(db, apps, caller, { issuer, providerValues, googl
   const handlers = new Map([
     ["workspace_show", async (member) => ({
       organization: { id: "ard", name: "ARD SEO-Toolbox", slug: "ard" },
-      role: "admin", email: { configured: false }, linkedDev: "off", composio: "off",
-      counts: { ...(await db.workspaceCounts(member.issuer)), pendingInvitations: 0, apps: apps.size },
+      role: await db.workspaceRole(member), email: { configured: false }, linkedDev: "off", composio: "off",
+      counts: { ...(await db.workspaceCounts(member.issuer)), apps: apps.size },
     })],
-    ["workspace_users", async (member) => ({ members: await db.workspaceMembers(member.issuer), invitations: [] })],
+    ["workspace_users", async (member) => ({ members: await db.workspaceMembers(member.issuer), invitations: await db.invites.list(member.issuer) })],
     ["workspace_groups", async (member) => ({ groups: await db.workspaceGroups(member.issuer) })],
     ["workspace_apps", () => ({
       apps: [...apps.values()].map(({ appId, manifest, status, tools, mcpTools }) =>
@@ -49,6 +49,11 @@ export function workspaceTools(db, apps, caller, { issuer, providerValues, googl
     ["workspace_group_members", (member, { group }) => db.admin.groupMembers(member, group)],
     ["workspace_group_apps", (member, { group }) => db.admin.groupApps(member, group, appIds)],
     ["workspace_activity", (member, args) => db.admin.audit(member, args, true)],
+    ["workspace_usage", async (member, { month }) => {
+      const usage = await db.usage.report(member, month, appIds.filter((id) => id === "openseo"));
+      if (!usage) throw new WorkspaceRefusal("Invalid UTC month.");
+      return usage;
+    }],
     ["workspace_audit", (member, args) => db.admin.audit(member, args, false)],
     ["signin_list", () => ({ providers: signinIds.map(signIn), password: false, access: false, outerRing: false })],
     ["signin_show", (_, { id }) => ({ provider: signIn(id) })],
@@ -82,7 +87,7 @@ export function workspaceTools(db, apps, caller, { issuer, providerValues, googl
     });
   }
   for (const action of ["app_access_set", "group_create", "group_set", "group_delete", "group_members_set",
-    "group_apps_set", "deactivate", "reactivate", "remove"]) {
+    "group_apps_set", "deactivate", "reactivate", "remove", "role", "invite", "uninvite", "app_cap", "cap_default"]) {
     handlers.set("workspace_" + action, (member, args) => db.admin.change(member, action, args, appIds));
   }
 

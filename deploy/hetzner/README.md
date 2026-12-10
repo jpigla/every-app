@@ -174,8 +174,39 @@ der Migration 009 bleiben 90 Tage, einschließlich pseudonymer Mitglieds-IDs,
 ohne Tool-Argumente, Inhalte oder Zugangsdaten. Sie liegen im
 verschlüsselten Portal-Backup. Bei Restore seit der Sicherung erfolgte
 Sperren, Grant-Änderungen und Google-Trennungen vor Netzfreigabe nachziehen.
-Andere administrative Cloud-Werkzeuge wie Einladungen, Providerregistrierung
-und Budgets sind hier nicht verdrahtet.
+Andere administrative Cloud-Werkzeuge wie E-Mail-Einladungsversand, dynamische Providerregistrierung
+und Budgets für andere Apps sind hier nicht verdrahtet.
+
+Für Einladungen und Rollentransfers setzt der authentifizierte Betreiber
+einmalig `ops/workspace-admin.sh owner-bootstrap <issuer> <subject>`
+für ein vorhandenes, aktives Mitglied ein. Workspace-Admins können
+Mitglieder einladen, nur Owner auch Admins. `everyapp_workspace_invite`
+liefert eine Einladungs-ID und keine Zugangsdaten. Im Portal unter
+**Einladungen** die ID auswählen bzw. eingeben und den erzeugten Einmalcode
+privat übergeben. Der Eingeladene gibt den Code dort ein und meldet sich
+mit der verifizierten eingeladenen E-Mail bei authentik an. Ein Code ist
+nach Neuausgabe, Widerruf, Ablauf oder erfolgreicher Annahme ungültig.
+Der Gateway versendet keine E-Mail. Einladungen gewähren keine implizite
+App-Freigabe. Der Owner kann mit `everyapp_workspace_role` einen zweiten
+Owner ernennen. Die eigene Rolle lässt sich nicht ändern. Direkte
+Operator-Eingriffe müssen weiterhin mindestens einen aktiven Owner erhalten.
+
+Für OpenSEO setzen `everyapp_workspace_cap_default` und
+`everyapp_workspace_app_cap` die UTC-Monatsgrenze in USD, ablesbar in
+`everyapp_workspace_usage`. Beobachtet werden die gemeldeten Preise von
+DataForSEO, OpenRouter und treg. Bei aktivem Cap hat die App höchstens einen
+neuen bepreisten Aufruf gleichzeitig. Der letzte begonnene Aufruf kann
+die Grenze überschreiten. Fehlt ein Kostenbeleg, setzt der Gateway bei aktivem Cap weitere Aufrufe
+aus. Abgelaufene Reservierungen lösen dieselbe Sperre aus.
+`ops/workspace-admin.sh usage-reconcile <issuer> openseo <YYYY-MM> <verified-extra-USD-micros>`
+bucht nur den anhand der Anbieterabrechnung bestätigten, noch nicht
+erfassten Differenzbetrag, auch 0 wenn nichts fehlt. Vor dem Aufruf
+`everyapp_workspace_usage` mit der Abrechnung abgleichen. Der Befehl
+löscht keine erfassten Kosten und erzeugt einen Audit-Eintrag.
+Für feste Obergrenzen zusätzlich Providerlimits setzen.
+Wiederherstellung behält Cap und Verbrauch, löscht Einladungen und markiert
+offene Reservierungen zur Abklärung. Kosten und Rechte seit dem Backup
+vor Wiederöffnung mit Anbieter und aktuellem Zustand abgleichen.
 
 `OPENSEO_PUBLIC_REPORTS=1` nur zusammen mit derselben Freigabe im OpenSEO-Dienst
 einschalten. Öffentliche Routen sind auf OpenSEO und auf Report-/Embed-

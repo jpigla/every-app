@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appHost, fixture, host, issuer, listen, request } from "./fixture.mjs";
 
-test("Chromium: portal, offline consent and external public embed", async () => {
+test("Chromium: portal, offline consent, external embed and invitation", async () => {
   const callback = "https://client.example.test/oauth/callback";
   const f = await fixture({ mcpRedirects: [callback], publicReports: true });
   const embedToken = "e".repeat(32);
@@ -101,6 +101,21 @@ test("Chromium: portal, offline consent and external public embed", async () => 
     expect(forwarded.headers["x-everyapp-public"]).toBeTruthy();
     expect(forwarded.headers.cookie).toBeUndefined();
     expect(forwarded.headers["x-everyapp-identity"]).toBeUndefined();
+
+    const actor = { issuer, subject: "test-subject" };
+    await f.pool.query("INSERT INTO group_members VALUES ($1,$2,'workspace-owner')", [issuer,actor.subject]);
+    const { invitation } = await f.db.admin.change(actor, "invite", { email: "browser-invite@example.test" }, []);
+    await page.goto(origin + "/_ard/invite");
+    await page.getByLabel("Einladungs-ID").fill(invitation.id);
+    await page.getByRole("button", { name: "Code erzeugen" }).click();
+    const inviteCode = await page.locator("pre").textContent();
+    expect(inviteCode).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+    f.claims({ sub: "browser-invite", email: "browser-invite@example.test" });
+    await external.goto(origin + "/_ard/invite");
+    await external.getByLabel("Code", { exact: true }).fill(inviteCode);
+    await external.getByRole("button", { name: "Anmelden" }).click();
+    await expect(external.getByRole("heading", { name: "ARD SEO-Toolbox" })).toBeVisible();
+    expect(await f.db.workspaceRole({ issuer, subject: "browser-invite" })).toBe("member");
   } finally {
     await browser?.close();
     if (tls) await new Promise((resolve) => tls.close(resolve));
