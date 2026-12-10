@@ -51,6 +51,9 @@ function portal(apps) {
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
     "content-type": "text/html; charset=utf-8",
+    // Browsers send Origin: null on a form POST from a no-referrer page.
+    // Keep Origin for logout while withholding the referrer across origins.
+    "referrer-policy": "same-origin",
     "content-security-policy": "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   } });
 }
@@ -177,7 +180,8 @@ export function serverFor(handler) {
       const request = new Request(url, { method: incoming.method, headers: incoming.headers,
         signal: abort.signal, ...(body ? { body, duplex: "half" } : {}) });
       const result = await handler(request, healthProbe);
-      const headers = { ...Object.fromEntries(result.headers), ...noStore };
+      const headers = { ...Object.fromEntries(result.headers), ...noStore,
+        "referrer-policy": result.headers.get("referrer-policy") ?? noStore["referrer-policy"] };
       const cookies = result.headers.getSetCookie();
       if (cookies.length) headers["set-cookie"] = cookies;
       res.writeHead(result.status, headers);

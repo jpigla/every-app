@@ -6,6 +6,7 @@ import { SignJWT, exportJWK } from "jose";
 import * as oidc from "openid-client";
 import pg from "pg";
 import { application, parseApps, serverFor } from "../dist/gateway.mjs";
+import { probeHandler } from "../dist/probe.mjs";
 import { createOidc } from "../src/oidc.mjs";
 import { migrate, store } from "../src/store.mjs";
 
@@ -78,18 +79,31 @@ export async function fixture() {
   await pool.query("INSERT INTO members VALUES ($1, $2)", [issuer, subject]);
   await pool.query("INSERT INTO group_members VALUES ($1, $2, 'editors')", [issuer, subject]);
   await pool.query("INSERT INTO group_grants VALUES ('probe', 'editors')");
+  const probe = probeHandler({ issuer: "https://" + host,
+    publicKeys: [publicKey.export({ type: "spki", format: "pem" })] });
   const backend = http.createServer((req, res) => {
     received.push({ path: req.url, headers: req.headers });
     res.setHeader("Set-Cookie", "__Host-ard_session=app; Path=/; Secure");
     res.setHeader("Clear-Site-Data", '"cookies"');
-    res.end("private application");
+    return probe(req, res);
   });
   const apps = parseApps(host, '[{"id":"probe","name":"Probe","target":"http://10.89.20.2:8080"}]');
-  apps.get(appHost).upstream = new URL(`http://127.0.0.1:${await listen(backend)}`);
-  const server = serverFor(application({ baseHost: host, apps, settings, key, db, provider: createOidc(settings, db, async () => config) }));
+  const backendPort = await listen(backend);
+  apps.get(appHost).upstream = new URL(`http://127.0.0.1:${backendPort}`);
+  const makeServer = () => serverFor(application({
+    baseHost: host, apps, settings, key, db, provider: createOidc(settings, db, async () => config),
+  }));
+  let server = makeServer();
   const port = await listen(server);
   return {
-    port, db, pool, received, publicKey, authorize,
+    port, backendPort, db, pool, received, publicKey, authorize,
+    async restartGateway() {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      server = makeServer();
+      server.listen(port, "127.0.0.1");
+      await once(server, "listening");
+    },
     claims: (value) => { claimOverrides = value; },
     badSignature: (value) => { failSignature = value; },
     revoke: () => pool.query("DELETE FROM group_grants WHERE app_id='probe'"),
@@ -107,7 +121,7 @@ export async function fixture() {
 
 export function request(port, hostname, path = "/", options = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ hostname: "127.0.0.1", port, path, method: options.method,
+    const req = http.request({ hostname: "127.0.0.1", port, path, agent: false, method: options.method,
       headers: { host: hostname, ...options.headers } }, (res) => {
       const headers = new Headers();
       for (let i = 0; i < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);

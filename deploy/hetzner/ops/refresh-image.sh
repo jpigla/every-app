@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /srv/apps/ard-toolbox
+cd "${ARD_TOOLBOX_ROOT:-/srv/apps/ard-toolbox}"
 exec 9>data/deploy.lock
 flock -n 9
 [[ -s config/enable-auto-deploy ]] || exit 0

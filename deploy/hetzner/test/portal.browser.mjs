@@ -36,11 +36,16 @@ test("Chromium: login, per-origin session, launch and revocation", async () => {
     await expect(page.getByRole("heading", { name: "ARD SEO-Toolbox" })).toBeVisible();
     expect((await context.cookies("https://" + appHost + "/")).length).toBe(0);
     await page.getByRole("link", { name: "Probe" }).click();
-    await expect(page.locator("body")).toHaveText("private application");
+    await expect(page.locator("body")).toContainText("EveryApp-Identität");
     expect((await context.cookies()).filter((cookie) => cookie.name === "__Host-ard_session")
       .map((cookie) => cookie.domain).sort()).toEqual([host, appHost].sort());
     await f.revoke();
     expect((await page.reload()).status()).toBe(403);
+    await page.goto("https://" + host + "/");
+    await expect(page.getByRole("link", { name: "Probe" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Aus Toolbox abmelden" }).click();
+    await expect(page).toHaveURL("https://" + host + "/_ard/signed-out");
+    await expect(page.locator("body")).toContainText("abgemeldet");
   } finally {
     await browser?.close();
     if (tls) await new Promise((resolve) => tls.close(resolve));

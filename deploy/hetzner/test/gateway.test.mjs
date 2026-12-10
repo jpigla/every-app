@@ -61,7 +61,7 @@ test("OIDC, host sessions, signed identity and immediate revocation against Post
 
   const cookie = await session(appHost);
   const served = await get(appHost, "/a?b=c", { headers: { cookie, "x-everyapp-identity": "forged", "cf-access-jwt-assertion": "forged" } });
-  assert.equal(await served.text(), "private application");
+  assert.match(await served.text(), /EveryApp-Identität.*bestätigt/);
   assert.equal(served.headers.get("set-cookie"), null);
   assert.equal(served.headers.get("clear-site-data"), null);
   assert.equal(served.headers.get("cache-control"), "no-store");
@@ -81,11 +81,13 @@ test("OIDC, host sessions, signed identity and immediate revocation against Post
   assert.doesNotMatch(await (await get(host, "/", { headers: { cookie: portalCookie } })).text(), />Probe</);
   assert.equal(f.received.length, 1);
   await f.grant();
+  await f.restartGateway();
   assert.equal((await get(appHost, "/", { headers: { cookie } })).status, 200);
   assert.equal((await get(host, "/_ard/logout", { method: "POST", headers: { cookie: portalCookie, origin: "https://" + host } })).status, 303);
   assert.equal((await get(appHost, "/", { headers: { cookie } })).status, 401);
   const fresh = await session(appHost);
   await f.disable();
   assert.equal((await get(appHost, "/", { headers: { cookie: fresh } })).status, 401);
+  assert.equal((await request(f.backendPort, "127.0.0.1", "/", { headers: { cookie } })).status, 401);
   assert.equal((await callback(host, await begin(host))).status, 403);
 });
