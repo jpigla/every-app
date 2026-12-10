@@ -41,6 +41,61 @@ export function store(pool) {
     async prune() {
       await pool.query("DELETE FROM login_attempts WHERE expires_at <= now()");
       await pool.query("DELETE FROM sessions WHERE expires_at <= now()");
+      await pool.query("DELETE FROM personal_tokens WHERE expires_at <= now()");
+      await pool.query("DELETE FROM ai_request_quota WHERE utc_day < (now() AT TIME ZONE 'UTC')::date - 30");
+    },
+    async consumeAiQuota(appId, limit) {
+      const { rowCount } = await pool.query(`INSERT INTO ai_request_quota (app_id,utc_day,calls)
+        VALUES ($1,(now() AT TIME ZONE 'UTC')::date,1)
+        ON CONFLICT (app_id,utc_day) DO UPDATE SET calls=ai_request_quota.calls+1
+        WHERE ai_request_quota.calls<$2 RETURNING calls`, [appId, limit]);
+      return rowCount === 1;
+    },
+    async createPat({ issuer, subject, email }, { id, value, label, appId, scope }) {
+      // Serialize issuance for this member and exclude concurrent deactivation.
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const member = await client.query("SELECT enabled FROM members WHERE issuer=$1 AND subject=$2 FOR UPDATE", [issuer, subject]);
+        let created = false;
+        if (member.rows[0]?.enabled) {
+          const { rows } = await client.query("SELECT count(*)::int AS n FROM personal_tokens WHERE issuer=$1 AND subject=$2", [issuer, subject]);
+          if (rows[0].n < 50) {
+            await client.query(`INSERT INTO personal_tokens
+              (id, token_hash, issuer, subject, email, label, app_id, scope, expires_at)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '30 days')`, [id, hash(value), issuer, subject, email, label, appId, scope]);
+            created = true;
+          }
+        }
+        await client.query("COMMIT");
+        return created;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally { client.release(); }
+    },
+    async pat(token, issuer) {
+      if (!token) return null;
+      return (await pool.query(`SELECT t.id,t.subject,t.email,t.issuer,t.app_id,t.scope
+        FROM personal_tokens t JOIN members m USING (issuer, subject)
+        WHERE t.token_hash=$1 AND t.issuer=$2 AND t.revoked_at IS NULL AND t.expires_at>now() AND m.enabled`,
+      [hash(token), issuer])).rows[0] ?? null;
+    },
+    async activePatFor(id, issuer, subject, appId) {
+      const { rows } = await pool.query(`SELECT EXISTS (
+        SELECT 1 FROM personal_tokens t JOIN members m USING (issuer,subject)
+        WHERE t.id=$1 AND t.issuer=$2 AND t.subject=$3 AND t.app_id=$4
+          AND t.revoked_at IS NULL AND t.expires_at>now() AND m.enabled
+      ) AS active`, [id, issuer, subject, appId]);
+      return rows[0].active;
+    },
+    async listPats({ issuer, subject }) {
+      return (await pool.query(`SELECT id,label,app_id,scope,expires_at,revoked_at FROM personal_tokens
+        WHERE issuer=$1 AND subject=$2 ORDER BY expires_at DESC`, [issuer, subject])).rows;
+    },
+    async revokePat({ issuer, subject }, id) {
+      return (await pool.query(`UPDATE personal_tokens SET revoked_at=coalesce(revoked_at,now())
+        WHERE issuer=$1 AND subject=$2 AND id=$3`, [issuer, subject, id])).rowCount > 0;
     },
     async beginLogin(state, browser, host, verifier, nonce, returnTo) {
       await pool.query(`INSERT INTO login_attempts

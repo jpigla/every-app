@@ -9,3 +9,13 @@ age -d -i "$2" "$1" | podman exec -i ard-toolbox-db pg_restore -U postgres \
   --role=portal --no-owner --no-acl --exit-on-error --single-transaction -d "$3"
 podman exec ard-toolbox-db psql -U postgres -d "$3" -v ON_ERROR_STOP=1 \
   -c 'TRUNCATE sessions, login_attempts'
+# A backup can predate a token revocation. Never resurrect bearer credentials.
+podman exec -i ard-toolbox-db psql -U postgres -d "$3" -v ON_ERROR_STOP=1 <<'SQL'
+DO $$
+BEGIN
+  IF to_regclass('public.personal_tokens') IS NOT NULL THEN
+    TRUNCATE personal_tokens;
+  END IF;
+END;
+$$;
+SQL

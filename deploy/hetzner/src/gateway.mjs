@@ -9,6 +9,11 @@ import pg from "pg";
 import { handleGatewayRequest } from "../../../packages/perimeter/src/gateway.ts";
 import { clearSession, createOidc, readCookie } from "./oidc.mjs";
 import { migrate, store } from "./store.mjs";
+import { bearer, escape, tokensPage } from "./pat.mjs";
+import { createAi, loadAiConfig, parseAiPolicy } from "./ai.mjs";
+export { createAi };
+import { createMcp } from "./mcp.mjs";
+import { attachWebSockets } from "./websocket.mjs";
 
 const DNS = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const APP_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -24,9 +29,9 @@ export function parseApps(baseHost, json) {
   const parsed = JSON.parse(json);
   if (!Array.isArray(parsed)) throw new Error("App registry must be an array");
   const apps = new Map();
-  for (const { id, name, target } of parsed) {
-    if (typeof id !== "string" || !APP_ID.test(id) || typeof name !== "string" || !name.trim()
-        || typeof target !== "string") throw new Error("Invalid app registry entry");
+  for (const { id, name, target, websocket = false, tools = false, ai } of parsed) {
+    if (typeof id !== "string" || !APP_ID.test(id) || id === "everyapp" || typeof name !== "string" || !name.trim()
+        || typeof target !== "string" || typeof websocket !== "boolean" || typeof tools !== "boolean") throw new Error("Invalid app registry entry");
     const upstream = new URL(target);
     const [a, b] = upstream.hostname.split(".").map(Number);
     const privateAddress = isIPv4(upstream.hostname) &&
@@ -35,20 +40,18 @@ export function parseApps(baseHost, json) {
         || upstream.search || upstream.hash) throw new Error("App target must be an internal HTTP origin");
     const hostname = `${id}.${baseHost}`;
     if (apps.has(hostname)) throw new Error("Duplicate app hostname");
-    apps.set(hostname, { upstream, hostname, appId: id, workerName: `every-ard-${id}`, tier: "service_binding",
+    apps.set(hostname, { upstream, hostname, websocket, tools, ai: ai === undefined ? null : parseAiPolicy(ai), appId: id, workerName: `every-ard-${id}`, tier: "service_binding",
       scope: "org", organizationId: "ard", status: "active", manifest: { id, name } });
   }
   return apps;
 }
-
-const escape = (value) => value.replace(/[&<>"']/g, (char) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 
 function portal(apps) {
   const links = apps.map((app) => `<li><a href="https://${app.hostname}/">${escape(app.manifest.name)}</a></li>`).join("");
   return new Response(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>ARD SEO-Toolbox</title><h1>ARD SEO-Toolbox</h1>
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
+<p><a href="/_ard/tokens">Persönliche Zugriffstoken</a></p>
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
     "content-type": "text/html; charset=utf-8",
     // Browsers send Origin: null on a form POST from a no-referrer page.
@@ -95,7 +98,39 @@ async function fetchApp(request, app) {
 
 export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db) }) {
   const issuer = `https://${baseHost}`;
-  return async (request, healthProbe = false) => {
+  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps });
+  function credential(request) {
+    const pat = bearer(request);
+    if (!settings || (request.headers.has("authorization") && (!pat || request.headers.has("cookie")))) return null;
+    return pat ? db.pat(pat, settings.issuer) :
+      db.session(readCookie(request), new URL(request.url).host, settings.issuer);
+  }
+  async function access(row, app) {
+    return !!row && (!row.app_id || row.app_id === app.appId) && db.mayOpen(row, app.appId);
+  }
+  function perimeter(request, app, transport) {
+    return handleGatewayRequest(request, {
+      env: {}, issuer, privateKeyPem: key, launcherUrl: issuer,
+      resolveApp: async () => app,
+      fetcherFor: () => ({ fetch: transport }),
+      thirdParty: {
+        startSession: (incoming) => {
+          const wanted = new URL(incoming.url);
+          return provider.login(wanted.origin, wanted.pathname + wanted.search);
+        },
+      },
+      authenticator: {
+        sessionCookieNames: ["__Host-ard_session"],
+        authenticate: async () => {
+          const row = await credential(request);
+          return row && { sub: row.subject, email: row.email, orgId: "ard", orgRole: "member",
+            row, ...(row.app_id ? { credential: { kind: "pat", channel: "api", actor: `pat:${row.id}`, scopes: [row.scope] } } : {}) };
+        },
+        hasAppAccess: ({ row }) => access(row, app),
+      },
+    });
+  }
+  const handle = async (request, healthProbe = false) => {
     const url = new URL(request.url);
     const host = url.host;
     const app = apps.get(host);
@@ -106,7 +141,12 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     if (!app && !isPortal) return new Response("Not found", { status: 404 });
     if (!PROXIED_METHODS.has(request.method)) return new Response(null, { status: 405 });
-    if (!SAFE.has(request.method) && request.headers.get("origin") !== url.origin) {
+    const hasAuth = request.headers.has("authorization");
+    const clientToken = bearer(request);
+    if (hasAuth && request.headers.has("cookie")) return new Response(null, { status: 401 });
+    if (app && hasAuth && !clientToken) return new Response(null, { status: 401 });
+    if (!SAFE.has(request.method) && request.headers.get("origin") !== url.origin &&
+        !((app || (isPortal && url.pathname === "/mcp")) && clientToken && !request.headers.has("origin"))) {
       return new Response("Origin nicht erlaubt", { status: 403 });
     }
     if (!provider) return new Response("OIDC ist noch nicht eingerichtet", { status: 503 });
@@ -124,6 +164,16 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     if (isPortal && url.pathname === "/_ard/signed-out" && request.method === "GET") {
       return new Response("Aus der ARD SEO-Toolbox abgemeldet.", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
+    if (isPortal && url.pathname === "/mcp") return mcp(request);
+    if (url.pathname === "/api/ai" || url.pathname.startsWith("/api/ai/")) return new Response(null, { status: 404 });
+    if (isPortal && url.pathname === "/_ard/tokens") {
+      const row = !hasAuth && await session();
+      if (!row) {
+        if (request.method === "GET" && !hasAuth) return provider.login(url.origin, url.pathname);
+        return new Response(null, { status: 401 });
+      }
+      return tokensPage(request, row, { db, apps });
+    }
     if (url.pathname === "/_ard" || url.pathname.startsWith("/_ard/")) return new Response(null, { status: 404 });
 
     if (isPortal) {
@@ -136,46 +186,58 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
         await db.mayOpen(row, entry.appId) ? entry : null));
       return portal(visible.filter(Boolean));
     }
-    // Browser sessions only. Do not let a client-supplied bearer select the
-    // perimeter's non-cookie CSRF branch.
-    if (request.headers.has("authorization") || request.headers.has("upgrade")) {
+    if (request.headers.has("upgrade")) {
       return new Response(null, { status: 400 });
     }
-    return handleGatewayRequest(request, {
-      env: {}, issuer, privateKeyPem: key, launcherUrl: issuer,
-      resolveApp: async () => app,
-      fetcherFor: () => ({ fetch: (outgoing) => fetchApp(outgoing, app) }),
-      thirdParty: {
-        startSession: (incoming) => {
-          const wanted = new URL(incoming.url);
-          return provider.login(wanted.origin, wanted.pathname + wanted.search);
-        },
-      },
-      authenticator: {
-        sessionCookieNames: ["__Host-ard_session"],
-        authenticate: async () => {
-          const row = await session();
-          return row && { sub: row.subject, email: row.email, orgId: "ard", orgRole: "member" };
-        },
-        hasAppAccess: ({ sub }, { appId }) => db.mayOpen({ issuer: settings.issuer, subject: sub }, appId),
-      },
-    });
+    return perimeter(request, app, (outgoing) => fetchApp(outgoing, app));
   };
+  handle.websocket = async (request) => {
+    const url = new URL(request.url);
+    const app = apps.get(url.host);
+    if (!app?.websocket || url.pathname === "/_ard" || url.pathname.startsWith("/_ard/")) return { status: 404 };
+    if (!provider) return { status: 503 };
+    if (request.headers.has("authorization") && (!bearer(request) || request.headers.has("cookie"))) return { status: 401 };
+    if (request.headers.has("origin") && request.headers.get("origin") !== url.origin) return { status: 403 };
+    request.headers.delete("accept");
+    let headers;
+    const response = await perimeter(request, app, async (outgoing) => {
+      const signed = outgoing.headers.get("x-everyapp-identity");
+      if (signed) headers = { "x-everyapp-identity": signed, "x-forwarded-host": app.hostname, "x-forwarded-proto": "https" };
+      return new Response(null, { status: 204 });
+    });
+    if (!headers) return { status: response.status };
+    const target = new URL(app.upstream);
+    target.protocol = "ws:";
+    target.pathname = url.pathname;
+    target.search = url.search;
+    return { target, headers, stillAllowed: async () => {
+      const row = await credential(request);
+      return (!row?.app_id || row.scope === "*") && await access(row, app);
+    } };
+  };
+  return handle;
 }
 
-export function serverFor(handler) {
+function incomingUrl(incoming, privateBinding = false) {
+  const name = privateBinding ? "x-ard-app-host" : "host";
+  const host = incoming.headers[name];
+  const healthProbe = !privateBinding && host?.match(/^127\.0\.0\.1(?::\d+)?$/) != null;
+  if ((!healthProbe && !DNS.test(host ?? "")) || incoming.headersDistinct[name]?.length !== 1 ||
+      !incoming.url?.startsWith("/") || incoming.url.startsWith("//") || incoming.url.includes("\\")) return null;
+  return { url: new URL(`https://${host}${incoming.url}`), healthProbe };
+}
+
+export function serverFor(handler, options) {
   const server = http.createServer({ requestTimeout: 65_000, headersTimeout: 10_000 }, async (incoming, res) => {
     const abort = new AbortController();
     res.on("close", () => abort.abort());
     try {
-      const host = incoming.headers.host;
-      const healthProbe = host?.match(/^127\.0\.0\.1(?::\d+)?$/) != null;
-      if ((!healthProbe && !DNS.test(host ?? "")) || incoming.headersDistinct.host?.length !== 1 ||
-          !incoming.url?.startsWith("/") || incoming.url.startsWith("//") || incoming.url.includes("\\")) {
+      const parsed = incomingUrl(incoming, options?.privateBinding);
+      if (!parsed) {
         res.writeHead(400, noStore).end();
         return;
       }
-      const url = new URL(`https://${host}${incoming.url}`);
+      const { url, healthProbe } = parsed;
       const body = ["GET", "HEAD"].includes(incoming.method) ? null : Readable.toWeb(incoming);
       const request = new Request(url, { method: incoming.method, headers: incoming.headers,
         signal: abort.signal, ...(body ? { body, duplex: "half" } : {}) });
@@ -197,7 +259,11 @@ export function serverFor(handler) {
       else res.destroy();
     }
   });
-  server.on("upgrade", (_req, socket) => socket.destroy());
+  server.closeWebSockets = attachWebSockets(server, (incoming) => {
+    const parsed = incomingUrl(incoming, options?.privateBinding);
+    if (!parsed || parsed.healthProbe) return null;
+    return new Request(parsed.url, { headers: incoming.headers });
+  }, handler.websocket, options);
   return server;
 }
 
@@ -208,7 +274,7 @@ async function main() {
   const privateKey = createPrivateKey(key);
   if (privateKey.asymmetricKeyType !== "rsa" || privateKey.asymmetricKeyDetails.modulusLength < 2048 ||
       !key.startsWith("-----BEGIN PRIVATE KEY-----")) throw new Error("Expected an RSA PKCS#8 private key");
-  const pool = new pg.Pool({ host: "10.89.0.10", user: "portal", database: "portal",
+  const pool = new pg.Pool({ host: process.env.PORTAL_DB_HOST ?? "10.89.0.10", user: "portal", database: "portal",
     password: (await readFile("/run/portal/postgres-password", "utf8")).trim(),
     connectionTimeoutMillis: 5000, statement_timeout: 5_000 });
   pool.on("error", () => console.error("PostgreSQL connection lost"));
@@ -221,8 +287,18 @@ async function main() {
   const settings = issuer ? { issuer, id, secret: (await readFile("/run/portal/oidc-secret", "utf8")).trim() } : null;
   if (settings && !settings.secret) throw new Error("Missing OIDC client secret");
   const server = serverFor(application({ baseHost, apps, settings, key, db }));
+  // The host publishes only port 8080. The SDK binding uses this private
+  // listener over the per-app Podman network.
+  const ai = [...apps.values()].some((app) => app.ai)
+    ? serverFor(createAi({ baseHost, apps, db, settings, key, config: await loadAiConfig(new URL("file:///run/portal/")) }), { privateBinding: true })
+    : null;
+  ai?.listen(8081, "0.0.0.0");
   server.listen(8080, "0.0.0.0");
-  process.on("SIGTERM", () => server.close(async () => { await pool.end(); process.exit(0); }));
+  process.on("SIGTERM", () => {
+    server.closeWebSockets();
+    Promise.all([server, ai].filter(Boolean).map((listener) => new Promise((resolve) => listener.close(resolve))))
+      .then(async () => { await pool.end(); process.exit(0); });
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -23,7 +23,7 @@ Der Hetzner-Port hat ein eigenes npm-Lockfile. Dessen `npm audit` meldete bei de
 
 ## Nicht portierter Funktionsumfang
 
-Der Port verwendet EveryApps Routing-Perimeter und SDK-Identität. Er liefert keinen Ersatz für die Cloudflare-Adminoberfläche, Worker-Installer oder Cloudflare Access. Öffentlich markierte App-Routen, AI-Provider, MCP/ToolBus, Rückkanal, PAT, WebSockets und native Clients fehlen im Port. OpenSEO wurde nicht installiert. Diese Funktionen sind weder als geprüft noch als Produktivbestand zu behandeln.
+Der [Funktionsabgleich](CAPABILITIES.md) unterscheidet den neuen PR-Stand, verbleibende Lücken und Cloudflare-spezifische Funktionen. OpenSEO wird separat portiert (ARD-45) und installiert (ARD-46).
 
 ## Nachtrag – Rootless-authentik und Registry-Rollout
 
@@ -54,3 +54,14 @@ Der Port verwendet EveryApps Routing-Perimeter und SDK-Identität. Er liefert ke
 - Aufbewahrung und Fehlerprüfung mit Wegwerfpfad ausgeführt. Alte Sätze werden gelöscht, der letzte überprüfte Vorgänger bleibt erhalten. Fehlender, veralteter und veränderter Satz führen zu einem Fehlerstatus. Der gemeinsame Hostausfall kann Schlüssel und Sicherungen vernichten.
 - Ein absichtlich leerer Wegwerfpfad führte auch als systemd-Unit zu `status=1/FAILURE` mit der Meldung im Benutzerjournal.
 - Einmal-Erstzugang, Ablehnung der erneuten Linknutzung (HTTP 404), eigenes Passwort und TOTP-Registrierung wurden in Chromium über den öffentlichen authentik-Router mit strikter TLS-Prüfung und einem Wegwerfkonto geprüft. Für das reale Konto muss der Kontoinhaber diese Schritte selbst ausführen.
+
+## Nachtrag – Zugangstoken, Tools, KI und WebSockets
+
+- Mit PostgreSQL, OIDC-Test-IdP, privater App und simuliertem KI-Anbieter geprüft: PAT-Erstellung, Digest statt Klartext, Geheimnis nicht in der Liste, keine fremde Tokenverwaltung, Herkunftsprüfung, App-Bindung, rein lesender Scope, Widerruf, Ablauf und Sperre über Neustart und Reaktivierung hinweg.
+- WebSocket-Relay zwischen echtem Client und privatem Backend geprüft. Binärer Roundtrip und Aushandlung des Subprotokolls erfolgreich. Falscher Origin, anonymer Handshake, direkter Backend-Aufruf und nicht freigeschalteter App-Host abgewiesen. Bestehende Verbindungen enden nach Entzug des App-Grants oder Widerruf des verwendeten PAT.
+- MCP-Initialize, Tool-Liste und lesender Tool-Call liefen über den gemeinsamen ToolBus und die signierte SDK-Schnittstelle des Testbackends. Schreibzugriff mit Lese-Token, Cookies, falscher Origin, öffentliche interne Tool-Routen und weitere Nutzung nach Rechteentzug waren gesperrt. Kein Test mit externem MCP-OAuth-Client.
+- Private KI-Bindung mit OpenAI-kompatibler Testantwort geprüft. Default-Chat und Embedding erreichen die vorgesehene Route. Falsche App-Audience, fehlende Identität, Cookie, unerlaubtes Modell oder Backend-Pfad, fehlender App-Zugriff und widerrufener PAT bleiben gesperrt. Das Anfragekontingent wird durchgesetzt. Client-Header und interne Identität gelangen nicht zum Anbieter. Keine produktiven Provider-Aufrufe.
+- SSH-Operatoraktionen für Mitglieder, direkte Freigaben und Gruppen auf einer Wegwerf-DB geprüft. Unbekanntes Mitglied und ungültiger Gruppenname wurden abgewiesen.
+- Das neue Image wurde auf Hetzner mit Rootless Podman gebaut und getrennt von Produktion gestartet. Alle drei Migrationen waren vorhanden, Health lieferte vor und nach einem Neustart HTTP 200. Der interne KI-Port wurde nicht veröffentlicht und verweigerte einen Zugriff ohne signierte Identität mit 401. Staging-Ressourcen anschließend entfernt. Diese Prüfung enthält noch keinen öffentlichen Traefik-WebSocket-Test.
+- Der automatische Refresh unterdrückt nach Rollback wiederholte Starts desselben fehlgeschlagenen Images. Der Skripttest prüft Rückkehr, Überspringen und bewusstes erneutes Ausrollen mit `--once`. Der echte GHCR-Pull auf Hetzner bleibt mit 403 gesperrt, die GitHub-Paketabfrage lieferte 404. Der neue Stand ist nicht in `main` und der Produktiv-Refresh bleibt aus.
+- Die Produktionsdienste für Portal und authentik blieben unverändert. Zwei planmäßige Sicherungsprüfungen liefen inzwischen erfolgreich (Prüftimer, nicht täglicher Backup-Timer). Philipps Erstlogin und TOTP wurden nicht ausgeführt.

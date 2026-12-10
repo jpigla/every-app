@@ -2,10 +2,11 @@ import http from "node:http";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import { generateKeyPairSync, createHash, randomUUID } from "node:crypto";
-import { SignJWT, exportJWK } from "jose";
+import { WebSocketServer } from "ws";
+import { SignJWT, exportJWK, jwtVerify } from "jose";
 import * as oidc from "openid-client";
 import pg from "pg";
-import { application, parseApps, serverFor } from "../dist/gateway.mjs";
+import { application, createAi, parseApps, serverFor } from "../dist/gateway.mjs";
 import { probeHandler } from "../dist/probe.mjs";
 import { createOidc } from "../src/oidc.mjs";
 import { migrate, store } from "../src/store.mjs";
@@ -81,23 +82,76 @@ export async function fixture() {
   await pool.query("INSERT INTO group_grants VALUES ('probe', 'editors')");
   const probe = probeHandler({ issuer: "https://" + host,
     publicKeys: [publicKey.export({ type: "spki", format: "pem" })] });
-  const backend = http.createServer((req, res) => {
+  const toolCalls = [];
+  const wsHeaders = [];
+  const aiCalls = [];
+  const catalogHash = "sha256:" + "a".repeat(64);
+  const verify = (token, audience = "every-ard-probe") =>
+    jwtVerify(token, publicKey, { issuer: "https://" + host, audience, algorithms: ["RS256"] });
+  const backend = http.createServer(async (req, res) => {
+    if (req.url.startsWith("/__everyapp/tools/")) {
+      try {
+        const list = req.url.endsWith("/list");
+        await verify(req.headers[list ? "x-everyapp-system" : "x-everyapp-identity"]);
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const input = JSON.parse(Buffer.concat(chunks).toString());
+        assertEqualProtocol(input.v);
+        res.setHeader("content-type", "application/json");
+        if (list) {
+          const tools = ["read", "write"].map((risk) => ({
+            name: risk + "_note", description: risk + " a note", risk, inputSchema: { type: "object", properties: {} },
+          }));
+          return res.end(JSON.stringify({ v: 1, hash: catalogHash, sdk: "fixture", tools }));
+        }
+        toolCalls.push({ input, headers: req.headers });
+        return res.end(JSON.stringify({ v: 1, catalogHash, result: { content: [{ type: "text", text: "note" }] } }));
+      } catch {
+        return res.writeHead(401).end();
+      }
+    }
     received.push({ path: req.url, headers: req.headers });
     res.setHeader("Set-Cookie", "__Host-ard_session=app; Path=/; Secure");
     res.setHeader("Clear-Site-Data", '"cookies"');
     return probe(req, res);
   });
-  const apps = parseApps(host, '[{"id":"probe","name":"Probe","target":"http://10.89.20.2:8080"}]');
+  function assertEqualProtocol(version) {
+    if (version !== 1) throw new Error("invalid protocol");
+  }
+  const wsBackend = new WebSocketServer({ noServer: true, handleProtocols: (p) => p.has("probe.v1") ? "probe.v1" : false });
+  backend.on("upgrade", async (req, socket, head) => {
+    try {
+      await verify(req.headers["x-everyapp-identity"]);
+      wsHeaders.push(req.headers);
+      wsBackend.handleUpgrade(req, socket, head, (ws) => ws.on("message", (data, binary) => ws.send(data, { binary })));
+    } catch { socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); }
+  });
+  const apps = parseApps(host, JSON.stringify([
+    { id: "probe", name: "Probe", target: "http://10.89.20.2:8080", websocket: true, tools: true,
+      ai: { providers: { openai: ["fixture-model", "fixture-embed"] }, default: true, dailyRequests: 2 } },
+    { id: "other", name: "Other", target: "http://10.89.20.3:8080" },
+  ]));
+  await pool.query("INSERT INTO group_grants VALUES ('other', 'editors')");
+  const ai = createAi({ baseHost: host, apps, db, settings, key,
+    config: { keys: new Map([["openai","fixture-provider-key"]]), defaultModel: { provider:"openai", model:"fixture-model", embeddings:"fixture-embed" } },
+    fetcher: async (target, request) => {
+      aiCalls.push({ target, request });
+      return Response.json({ stub: true }, { headers: { "x-ignored": "upstream-only" } });
+    },
+  });
+  const aiServer = serverFor(ai, { privateBinding: true });
+  const aiPort = await listen(aiServer);
   const backendPort = await listen(backend);
   apps.get(appHost).upstream = new URL(`http://127.0.0.1:${backendPort}`);
   const makeServer = () => serverFor(application({
     baseHost: host, apps, settings, key, db, provider: createOidc(settings, db, async () => config),
-  }));
+  }), { recheckMs: 100 });
   let server = makeServer();
   const port = await listen(server);
   return {
-    port, backendPort, db, pool, received, publicKey, authorize,
+    port, backendPort, aiPort, db, pool, received, wsHeaders, toolCalls, aiCalls, publicKey, authorize,
     async restartGateway() {
+      server.closeWebSockets();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       server = makeServer();
@@ -110,11 +164,14 @@ export async function fixture() {
     grant: () => pool.query("INSERT INTO app_grants VALUES ('probe', $1, $2)", [issuer, subject]),
     disable: () => pool.query("UPDATE members SET enabled=false WHERE issuer=$1 AND subject=$2", [issuer, subject]),
     async close() {
+      server.closeWebSockets();
       server.closeAllConnections();
-      await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => backend.close(resolve))]);
+      for (const ws of wsBackend.clients) ws.terminate();
+      aiServer.closeAllConnections();
+      await Promise.all([server, backend, aiServer].map((s) => new Promise((resolve) => s.close(resolve))));
       await pool.end();
-      await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
-      await admin.end();
+      try { await admin.query(`DROP DATABASE ${name}`); }
+      finally { await admin.end(); }
     },
   };
 }
@@ -129,7 +186,7 @@ export function request(port, hostname, path = "/", options = {}) {
         { status: res.statusCode, headers }));
     });
     req.on("error", reject);
-    req.end();
+    req.end(options.body);
   });
 }
 

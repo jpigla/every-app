@@ -6,6 +6,7 @@ on:
       - 'deploy/hetzner/**'
       - 'packages/perimeter/src/**'
       - 'packages/sdk/src/**'
+      - 'packages/toolbus/src/**'
       - '.github/workflows/hetzner.yml'
   push:
     branches: [main]
