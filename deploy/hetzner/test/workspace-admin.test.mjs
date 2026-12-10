@@ -61,6 +61,11 @@ test("workspace changes are realm-bound, audited and revoke sessions before reac
     assert(await f.db.pat(pat, issuer));
     assert(await f.db.mcpOauthToken(appAccess, issuer));
     assert(await oauth.find(issuer, access));
+    await query("UPDATE openseo_mcp_refresh SET rotate_after=now() WHERE issuer=$1 AND subject=$2", [issuer, target.subject]);
+    const rotated = { access: "second-access", refresh: "second-refresh" };
+    assert(await oauth.rotate(issuer, { oldRefresh: refresh, clientId: workspace.clientId }, rotated, () => true));
+    assert.equal(await oauth.find(issuer, access), undefined);
+    assert(await oauth.find(issuer, rotated.access));
     await assert.rejects(change("deactivate", { user: actor.subject }), /own membership/);
     await change("deactivate", { user: target.subject });
     assert(!(await f.db.mayOpen(target, "other")));
@@ -71,9 +76,14 @@ test("workspace changes are realm-bound, audited and revoke sessions before reac
     assert(await f.db.session(session + "u", host, memberIssuer));
     assert.equal(await f.db.pat(pat, issuer), null);
     assert.equal(await f.db.mcpOauthToken(appAccess, issuer), null);
-    assert.equal(await oauth.find(issuer, access), undefined);
-    assert.equal(await oauth.rotate(issuer, { oldRefresh: refresh, clientId: workspace.clientId },
-      { access: "second-access", refresh: "second-refresh" }, () => true), null);
+    assert.equal(await oauth.find(issuer, rotated.access), undefined);
+    const retry = { access: "third-access", refresh: "third-refresh" };
+    for (const oldRefresh of [rotated.refresh, refresh]) {
+      assert.equal(await oauth.rotate(issuer, { oldRefresh, clientId: workspace.clientId }, retry, () => true), null);
+    }
+    const freshSession = "f".repeat(43);
+    assert(await f.db.openSession(freshSession, issuer, target.subject, identity.email, host));
+    assert(await f.db.session(freshSession, host, issuer));
     await assert.rejects(change("remove", { user: target.subject, confirm: false }), /confirmation/);
     await f.db.admin.activity(actor, { appId: "probe", tool: "probe_read_note", decision: "allowed", outcome: "ok", risk: "read" });
     const first = await f.db.admin.audit(actor, { limit: 1 }, false);
