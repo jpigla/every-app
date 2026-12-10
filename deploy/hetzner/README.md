@@ -17,11 +17,11 @@ Browser → bestehendes Traefik (TLS, exakte Hosts) → Loopback-Gateway
 | Better Auth und Cloudflare Access | authentik als OIDC-Provider, Authorization Code mit PKCE S256, State, Nonce, Signaturprüfung und hostgebundenen Sitzungen |
 | D1 und KV | Neues PostgreSQL-Schema für Portalmitglieder, Sitzungen und App-Freigaben. Kein Import von Upstream-D1/KV. |
 | Service Bindings, Dispatch und Worker-DNS | EveryApp-Perimeter mit fest konfigurierten privaten HTTP-Upstreams und je App eigenem Host. Signierte, kurzlebige RS256-Identität für genau eine Audience. |
-| TanStack-Verwaltung, Cloudflare-Installer, öffentliche App-Routen, AI-Provider, MCP/ToolBus, Rückkanal, PAT, WebSockets, native Clients | Nicht portiert. Launcher und App-Gateway sind getrennt von diesen Upstream-Funktionen. Keine Annahme, dass bestehende EveryApp-Worker unverändert laufen. |
+| TanStack-Verwaltung, Cloudflare-Installer, öffentliche App-Routen, generischer Provider- und WebSocket-Proxy, MCP/ToolBus, PAT, native Clients | Nicht portiert. Der OpenSEO-spezifische Pfad ist unten beschrieben. Launcher und App-Gateway sind getrennt von diesen Upstream-Funktionen. Keine Annahme, dass bestehende EveryApp-Worker unverändert laufen. |
 
 Die App-Registry ist eine private Betriebsdatei. Rollen/Freigaben gehören in PostgreSQL. Die Toolbox fragt sie auf jeder App-Anfrage ab, auch wenn bereits eine Sitzung besteht. Eine Gruppe ist hier eine **Portalgruppe**, keine automatisch synchronisierte authentik-Gruppe. Änderungen in authentik allein sperren keine bestehende Toolbox-Sitzung. Für sofortige Sperren zusätzlich das Portalmitglied deaktivieren oder die App-Freigabe in PostgreSQL entziehen. Die Sitzung läuft höchstens 30 Minuten. Toolbox-Logout widerruft alle Toolbox-Sitzungen dieses Kontos, aber nicht die Sitzung in authentik.
 
-Für unabhängig veröffentlichte Apps sind separate Repositories und Betriebsverzeichnisse sinnvoll. Für OpenSEO ist der [Fork bereits vorhanden](https://github.com/jpigla/open-seo) und [Self-Hosting vom Projekt beschrieben](https://github.com/every-app/open-seo/blob/main/docs/SELF_HOSTING_DOCKER.md). Die spätere Integration muss Anmeldung, Persistenz und MCP getrennt prüfen. Keine offene Ersteinrichtung, kein öffentlicher Backend-Port und kein Identitäts-Header ohne Verifikation. Für Apps ohne EveryApp-SDK einen app-spezifischen Adapter vorsehen, der das JWT prüft und nur die vom Backend erwartete Identität weitergibt. Die App bleibt für Autorisierung *innerhalb* ihrer eigenen Daten zuständig.
+Für unabhängig veröffentlichte Apps sind separate Repositories und Betriebsverzeichnisse sinnvoll. Für OpenSEO ist der [Fork bereits vorhanden](https://github.com/jpigla/open-seo) und [Self-Hosting vom Projekt beschrieben](https://github.com/every-app/open-seo/blob/main/docs/SELF_HOSTING_DOCKER.md). Das OpenSEO-Profil koppelt den privaten HTTP-Dienst und die freigegebenen Provider an dieses Gateway. Keine offene Ersteinrichtung, kein öffentlicher Backend-Port und kein Identitäts-Header ohne Verifikation. Für Apps ohne EveryApp-SDK einen app-spezifischen Adapter vorsehen, der das JWT prüft und nur die vom Backend erwartete Identität weitergibt. Die App bleibt für Autorisierung *innerhalb* ihrer eigenen Daten zuständig.
 
 Compose kann lokale Stacks abbilden, ist auf diesem Host für den Gateway-Betrieb aber nicht nötig. Coolify würde für die beauftragte Installation ein zweites Deployment-System und zusätzliche Docker-Rechte einführen. Hier nutzen wir den vorhandenen Traefik, Podman/systemd und GitHub Actions mit einem Pull vom Host. Keine CI-SSH-Zugangsdaten. Falls authentik neu aufgesetzt wird, getrennte PostgreSQL-Instanz und getrennte Backups vorsehen. Der Portal-User ist kein DB-Superuser.
 
@@ -70,7 +70,53 @@ COMMIT;
 
 Die App unter `/srv/apps/<app-name>` mit eigener Persistenz und eigenem systemd-Benutzerdienst bereitstellen. Für den Gateway-Verkehr ein neues internes Netz `ard-app-<id>` mit kollisionsfreiem Subnetz anlegen und dort eine feste private IPv4-Adresse (RFC 1918) vergeben. Container ohne zusätzliche Privilegien betreiben, für einfache Dienste alle Linux-Capabilities abwerfen. Das Backend nicht veröffentlichen und nicht an das Portal-DB-Netz oder Netze anderer Apps hängen. Lokale App-DB und Egress getrennt planen. `config/app-networks` um den Netznamen ergänzen und in `config/gateway/apps.json` einen Eintrag der Form `[{"id":"probe","name":"Identitätstest","target":"http://10.89.20.2:8080"}]` anlegen. Pro App-Host DNS, exakten HTTPS-Router mit demselben Gateway-Ziel und exakten OIDC-Callback registrieren. Die App prüft `x-everyapp-identity` gegen den öffentlichen Schlüssel, Issuer `https://ard.jpigla.de` und Audience `every-ard-<id>`. Nur die Verifikationsschlüssel an die App geben.
 
-Das Beispiel `dist/probe.mjs` im OCI-Image macht diese Prüfung und braucht nur `PORTAL_HOST` sowie den öffentlichen Schlüssel in `/run/probe/identity-public.pem`. Es veröffentlicht selbst keinen Port. Eine unverifizierte direkte HTTP-Anfrage muss 401 liefern. Gateway-Tokens, Benutzer-Cookies und fremde Trust-Header werden nicht weitergegeben. Der Proxy akzeptiert keine Upgrades und entfernt App-Cookies und CORS-Antworten. Apps mit eigenen Cookie-Sitzungen, OAuth-Redirects oder WebSockets benötigen vor Freigabe eine gesonderte Integrationslösung. Sichere HTTP-Methoden dürfen keine Schreiboperation auslösen. Rechteentzug greift beim nächsten zugelassenen Request, nicht rückwirkend bei bereits laufenden Anfragen.
+Das Beispiel `dist/probe.mjs` im OCI-Image macht diese Prüfung und braucht nur `PORTAL_HOST` sowie den öffentlichen Schlüssel in `/run/probe/identity-public.pem`. Es veröffentlicht selbst keinen Port. Eine unverifizierte direkte HTTP-Anfrage muss 401 liefern. Gateway-Tokens, Benutzer-Cookies und fremde Trust-Header werden nicht weitergegeben. Der Proxy entfernt App-Cookies und CORS-Antworten. Upgrades sind nur für OpenSEO-SAM an dessen App-Host vorgesehen. Apps mit eigenen Cookie-Sitzungen, OAuth-Redirects oder WebSockets benötigen vor Freigabe eine gesonderte Integrationslösung. Sichere HTTP-Methoden dürfen keine Schreiboperation auslösen. Rechteentzug greift beim nächsten zugelassenen Request, nicht rückwirkend bei bereits laufenden Anfragen.
+
+### OpenSEO mit Portal-Anmeldung und gemeinsamen Providern
+
+Voraussetzung ist das ergänzende EveryApp-Profil aus
+[OpenSEO PR #1](https://github.com/jpigla/open-seo/pull/1). Registrierung und
+Secrets bleiben außerhalb der Repositories. Eine App-Freigabe
+für `openseo` und ein aktives Portalmitglied sind für den Zugriff
+erforderlich. Die lokale Portalgruppe `openseo-admin` gibt den Mitgliedern
+mit App-Freigabe die OpenSEO-Rolle `admin`. Schreibzugriff auf
+`group_members` bleibt beim Gateway-Betreiber. Der App-Host bekommt einen
+exakten Callback im **selben** authentik-Client und einen TLS-Router mit
+dem **Gateway** als Ziel. Die beiden Gateway-Cookies werden nicht über
+Subdomains geteilt. authentik verwendet bei Navigation zur App seine Sitzung
+erneut und der Gateway legt eine hostgebundene App-Host-Sitzung an. Der
+OpenSEO-Server bekommt nur die signierte Benutzeridentität und prüft
+Projekt- und SAM-Rechte selbst.
+
+Gemeinsame Provider werden in `config/gateway/openseo-providers.json`
+(Modus 0600, nur Gateway) definiert. Das Feld `token` enthält dieselben
+64 zufälligen Hex-Zeichen, die ausschließlich die OpenSEO-Instanz als
+Transport-Credential erhält. Dazu nach Bedarf `DATAFORSEO_API_KEY` oder
+`TREG_API_TOKEN`, `OPENROUTER_API_KEY` und `CONTEXT_API_KEY` als
+Strings setzen. An den App-Server gelangen keine Provider-Keys. Ohne
+Datei bleibt der Provider-Proxy geschlossen. OpenSEO nutzt den
+Portal-HTTPS-Origin und die Route `/_ard/providers/openseo/…`.
+Nur das App-Token authentifiziert diesen Rückkanal. Cookies, Browser-Origin,
+fremde Provider-Pfade, Konto-Verwaltungsrouten und Redirects werden verworfen.
+Bei Benutzeraufrufen prüft der Gateway zusätzlich JWT-Audience, Organisation
+und aktuelle App-Freigabe. App-Hintergrundarbeit verwendet keinen
+benutzerbezogenen Providerzugriff.
+
+Autorisierungsheader am vorhandenen TLS-Proxy nicht protokollieren.
+Providerbudgets und auf die Aufgabe beschränkte Konten/Keys vor Freigabe
+einrichten. Gleichzeitige Aufrufe sind begrenzt, es gibt hier aber keine
+persistente Kostenabrechnung oder Tagesquote. Bei Token-Rotation Gateway- und
+App-Datei koordinieren und beide Dienste neu laden. Google-OAuth, Google-Maps-Kacheln,
+Gateway-MCP und der Cloudflare-Transferpfad werden hier nicht portiert.
+
+SAM-WebSockets sind nur am OpenSEO-App-Host auf `/agents/` erlaubt. Die
+Origin muss exakt der HTTPS-App-Origin entsprechen. Der Gateway prüft Cookie
+und App-Freigabe wie bei normalen Requests, reicht weder Cookies noch
+eingesandte Trust-Header durch und kappt offene Sockets spätestens nach
+110 Sekunden. Rechteentzug wirkt damit auf neue Sockets sofort, nicht auf
+bereits gesendete Nachrichten. Beim Abnahmelauf echte WebSockets über
+Traefik, parallele Sitzungen mit getrennten SAM-Sitzungen und erneute
+Verbindungen nach Rechteentzug prüfen.
 
 ### Deployment und Rückweg
 

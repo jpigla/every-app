@@ -72,6 +72,11 @@ export function store(pool) {
                   WHERE gm.issuer=m.issuer AND gm.subject=m.subject AND gg.app_id=$3))
         ) AS allowed`, [issuer, subject, appId])).rows[0].allowed;
     },
+    async isOpenSeoAdmin({ issuer, subject }) {
+      return (await pool.query(`SELECT EXISTS (
+        SELECT 1 FROM group_members WHERE issuer=$1 AND subject=$2 AND group_name='openseo-admin'
+      ) AS allowed`, [issuer, subject])).rows[0].allowed;
+    },
     async logout({ issuer, subject }) {
       await pool.query("DELETE FROM sessions WHERE issuer=$1 AND subject=$2", [issuer, subject]);
     },

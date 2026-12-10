@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 const path = (url) => fileURLToPath(new URL(url, import.meta.url));
 
 await build({
-  entryPoints: { gateway: "src/gateway.mjs", probe: "src/probe.mjs" },
+  entryPoints: { gateway: "src/gateway.mjs", probe: "src/probe.mjs", providers: "src/providers.mjs" },
   bundle: true,
   platform: "node",
   target: "node22",

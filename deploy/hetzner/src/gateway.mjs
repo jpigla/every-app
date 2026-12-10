@@ -4,7 +4,9 @@ import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
-import { createPrivateKey } from "node:crypto";
+import { createPrivateKey, createPublicKey } from "node:crypto";
+import { createProviderProxy, OPENSEO_ID, parseProviderSettings, PORTAL_ORG, PROVIDER_PREFIX } from "./providers.mjs";
+import { socketHandler } from "./websocket.mjs";
 import pg from "pg";
 import { handleGatewayRequest } from "../../../packages/perimeter/src/gateway.ts";
 import { clearSession, createOidc, readCookie } from "./oidc.mjs";
@@ -65,6 +67,9 @@ async function fetchApp(request, app) {
   target.search = publicUrl.search;
   const headers = new Headers();
   for (const key of inbound) if (request.headers.has(key)) headers.set(key, request.headers.get(key));
+  if (app.appId === OPENSEO_ID && request.headers.get("x-tsr-serverfn") === "true") {
+    headers.set("x-tsr-serverfn", "true");
+  }
   headers.set("accept-encoding", "identity");
   headers.set("x-forwarded-host", app.hostname);
   headers.set("x-forwarded-proto", "https");
@@ -74,6 +79,11 @@ async function fetchApp(request, app) {
 
   const safe = new Headers();
   for (const key of outbound) if (response.headers.has(key)) safe.set(key, response.headers.get(key));
+  if (app.appId === OPENSEO_ID) {
+    for (const key of ["x-tss-serialized", "x-tss-raw"]) {
+      if (response.headers.has(key)) safe.set(key, response.headers.get(key));
+    }
+  }
   if (safe.has("location")) {
     const destination = new URL(safe.get("location"), publicUrl);
     if (destination.origin === app.upstream.origin) {
@@ -93,9 +103,16 @@ async function fetchApp(request, app) {
   return new Response(response.body, { status: response.status, headers: safe });
 }
 
-export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db) }) {
+export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db),
+    providerValues, fetchUpstream }) {
   const issuer = `https://${baseHost}`;
-  return async (request, healthProbe = false) => {
+  const seoApp = apps.get(`${OPENSEO_ID}.${baseHost}`);
+  const providerProxy = seoApp && settings && providerValues ? createProviderProxy({
+    values: providerValues, issuer, audience: seoApp.workerName,
+    publicKeys: [createPublicKey(key).export({ type: "spki", format: "pem" })],
+    mayOpen: (subject) => db.mayOpen({ issuer: settings.issuer, subject }, OPENSEO_ID), fetchUpstream,
+  }) : null;
+  return async (request, healthProbe = false, upgradeTo = null) => {
     const url = new URL(request.url);
     const host = url.host;
     const app = apps.get(host);
@@ -105,6 +122,9 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       return Response.json({ status: "ok", oidcConfigured: !!provider });
     }
     if (!app && !isPortal) return new Response("Not found", { status: 404 });
+    if (isPortal && url.pathname.startsWith(PROVIDER_PREFIX + "/")) {
+      return providerProxy ? providerProxy(request) : new Response(null, { status: 404 });
+    }
     if (!PROXIED_METHODS.has(request.method)) return new Response(null, { status: 405 });
     if (!SAFE.has(request.method) && request.headers.get("origin") !== url.origin) {
       return new Response("Origin nicht erlaubt", { status: 403 });
@@ -138,13 +158,16 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     // Browser sessions only. Do not let a client-supplied bearer select the
     // perimeter's non-cookie CSRF branch.
-    if (request.headers.has("authorization") || request.headers.has("upgrade")) {
+    if (request.headers.has("authorization") || (request.headers.has("upgrade") && !upgradeTo)) {
       return new Response(null, { status: 400 });
+    }
+    if (upgradeTo && (app.appId !== OPENSEO_ID || !url.pathname.startsWith("/agents/"))) {
+      return new Response(null, { status: 404 });
     }
     return handleGatewayRequest(request, {
       env: {}, issuer, privateKeyPem: key, launcherUrl: issuer,
       resolveApp: async () => app,
-      fetcherFor: () => ({ fetch: (outgoing) => fetchApp(outgoing, app) }),
+      fetcherFor: () => ({ fetch: (outgoing) => upgradeTo ? upgradeTo(outgoing, app) : fetchApp(outgoing, app) }),
       thirdParty: {
         startSession: (incoming) => {
           const wanted = new URL(incoming.url);
@@ -155,7 +178,9 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
         sessionCookieNames: ["__Host-ard_session"],
         authenticate: async () => {
           const row = await session();
-          return row && { sub: row.subject, email: row.email, orgId: "ard", orgRole: "member" };
+          if (!row) return null;
+          const orgRole = app.appId === OPENSEO_ID && await db.isOpenSeoAdmin?.(row) ? "admin" : "member";
+          return { sub: row.subject, email: row.email, orgId: PORTAL_ORG, orgRole };
         },
         hasAppAccess: ({ sub }, { appId }) => db.mayOpen({ issuer: settings.issuer, subject: sub }, appId),
       },
@@ -197,7 +222,13 @@ export function serverFor(handler) {
       else res.destroy();
     }
   });
-  server.on("upgrade", (_req, socket) => socket.destroy());
+  const sockets = socketHandler(handler, (host) => DNS.test(host ?? ""));
+  server.on("upgrade", sockets.upgrade);
+  const close = server.close.bind(server);
+  server.close = (...args) => {
+    sockets.close();
+    return close(...args);
+  };
   return server;
 }
 
@@ -220,7 +251,12 @@ async function main() {
   if (!!issuer !== !!id || (issuer && new URL(issuer).protocol !== "https:")) throw new Error("Invalid OIDC settings");
   const settings = issuer ? { issuer, id, secret: (await readFile("/run/portal/oidc-secret", "utf8")).trim() } : null;
   if (settings && !settings.secret) throw new Error("Missing OIDC client secret");
-  const server = serverFor(application({ baseHost, apps, settings, key, db }));
+  const providerFile = await readFile("/run/portal/openseo-providers.json", "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  const providerValues = providerFile === null ? null : parseProviderSettings(providerFile);
+  const server = serverFor(application({ baseHost, apps, settings, key, db, providerValues }));
   server.listen(8080, "0.0.0.0");
   process.on("SIGTERM", () => server.close(async () => { await pool.end(); process.exit(0); }));
 }
