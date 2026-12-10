@@ -159,7 +159,7 @@ const CSP_FLOOR: Record<string, { floor: string; allowed: string[] }> = {
 };
 
 /** Merge an app-supplied CSP with the non-negotiable floor directives. */
-export function enforceCspFloor(appCsp: string): string {
+export function enforceCspFloor(appCsp: string, publicFrame = false): string {
   const directives = new Map<string, string>();
   for (const raw of appCsp.split(";")) {
     const part = raw.trim();
@@ -171,7 +171,8 @@ export function enforceCspFloor(appCsp: string): string {
   }
   for (const [name, { floor, allowed }] of Object.entries(CSP_FLOOR)) {
     const chosen = directives.get(name)?.toLowerCase();
-    directives.set(name, chosen && allowed.includes(chosen) ? chosen : floor);
+    const explicitPublicFrame = name === "frame-ancestors" && publicFrame && chosen === "*";
+    directives.set(name, chosen && (explicitPublicFrame || allowed.includes(chosen)) ? chosen : floor);
   }
   return [...directives.entries()]
     .map(([name, value]) => (value ? `${name} ${value}` : name))
@@ -213,6 +214,8 @@ function stripDomainAttribute(cookie: string): string {
 const DEFAULT_HSTS = "max-age=63072000; includeSubDomains; preload";
 
 export interface SecurityHeaderOptions {
+  /** An anonymous, explicitly allowlisted page may opt in to external frames. */
+  publicFrame?: boolean;
   /** Defaults to `strict-origin-when-cross-origin`. */
   referrerPolicy?: string;
   /**
@@ -269,10 +272,12 @@ export function withSecurityHeaders(
 
   if (isHtml) {
     const appCsp = headers.get("content-security-policy");
-    const csp = appCsp ? enforceCspFloor(appCsp) : BASELINE_CSP;
+    const csp = appCsp ? enforceCspFloor(appCsp, options.publicFrame) : BASELINE_CSP;
     headers.set("Content-Security-Policy", csp);
     if (/(^|;\s*)frame-ancestors 'self'(;|$)/.test(csp)) {
       headers.set("X-Frame-Options", "SAMEORIGIN");
+    } else if (options.publicFrame && /(^|;\s*)frame-ancestors \*(;|$)/.test(csp)) {
+      headers.delete("X-Frame-Options");
     }
   }
 

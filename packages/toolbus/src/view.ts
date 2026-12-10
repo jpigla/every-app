@@ -1,5 +1,5 @@
 import { type BuiltinHostOptions, type ListingMode } from "./builtins";
-import { evaluateToolPolicy } from "./policy";
+import { evaluateToolPolicy, principalForApp } from "./policy";
 import { listTools } from "./server";
 import type {
   McpPrincipal,
@@ -80,7 +80,7 @@ function reachableToolCount(
   let count = 0;
   for (const app of apps) {
     for (const tool of app.tools) {
-      if (evaluateToolPolicy(tool, principal).action === "allow") count += 1;
+      if (evaluateToolPolicy(tool, principalForApp(principal, app)).action === "allow") count += 1;
     }
   }
   return count;
@@ -214,6 +214,7 @@ export function gatewaySurfaceView(
     listing?: ListingMode;
     /** Whether the host runs the workspace tools (`ToolBusDeps.workspace`). */
     workspace?: boolean;
+    workspaceSupports?: (name: string) => boolean;
     /** Whether the host registers providers here (`WorkspaceHost.providers`). */
     providers?: boolean;
   } = {},
@@ -226,6 +227,7 @@ export function gatewaySurfaceView(
     options.listing ??
     defaultListing(principal, apps, {
       workspace: options.workspace === true,
+      ...(options.workspaceSupports ? { workspaceSupports: options.workspaceSupports } : {}),
       providers: options.providers === true,
     });
   return {

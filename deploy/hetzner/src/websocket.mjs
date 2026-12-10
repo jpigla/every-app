@@ -41,10 +41,11 @@ export function attachWebSockets(server, toRequest, authorize, { recheckMs = 5_0
       if (!result.target) return reject(socket, result.status, "Upgrade Refused");
       const upstream = new WebSocket(result.target, protocols, { ...options, headers: result.headers,
         handshakeTimeout: 5_000, followRedirects: false });
-      let downstream, checker, closing, revoking = false;
+      let downstream, checker, closing, expiry, revoking = false;
       const stop = () => {
         clearInterval(checker);
         clearTimeout(closing);
+        clearTimeout(expiry);
         upstream.terminate();
         downstream?.terminate();
         socket.destroy();
@@ -73,6 +74,7 @@ export function attachWebSockets(server, toRequest, authorize, { recheckMs = 5_0
               client.close(1008, "Access revoked");
               closing = setTimeout(stop, 2000);
             };
+            if (result.lifetimeMs) expiry = setTimeout(stop, result.lifetimeMs);
             checker = setInterval(async () => {
               if (checking) return;
               checking = true;

@@ -48,7 +48,7 @@ import {
   resolveToolName,
   splitNamespacedToolName,
 } from "./names";
-import { evaluateToolPolicy } from "./policy";
+import { evaluateToolPolicy, principalForApp } from "./policy";
 import type {
   JsonObject,
   McpAccess,
@@ -315,6 +315,7 @@ async function runBuiltin(
   if (builtin.kind === "answer") {
     const answer = runBuiltinTool(builtin, view, checked.args, {
       workspace: deps.workspace !== undefined,
+      ...(deps.workspace?.supports ? { workspaceSupports: deps.workspace.supports } : {}),
       providers: deps.workspace?.providers === true,
     });
     if ("problem" in answer) return refuse(answer.problem, digest);
@@ -379,7 +380,7 @@ async function runHostTool(
   };
 
   const workspace = deps.workspace;
-  if (!workspace) return unknown("unknown_tool");
+  if (!workspace || workspace.supports?.(builtin.name) === false) return unknown("unknown_tool");
   // A tool that writes the provider registry runs only where the host
   // registers providers (a self-hosted gateway): elsewhere it is as unknown
   // as without a host.
@@ -492,7 +493,8 @@ async function runAppTool(
   const { app, tool } = target;
   const about = { appId: app.appId, appRowId: app.rowId, risk: tool.risk };
 
-  const policy = evaluateToolPolicy(tool, principal);
+  const appPrincipal = principalForApp(principal, app);
+  const policy = evaluateToolPolicy(tool, appPrincipal);
   if (policy.action !== "allow") {
     return unknown({ ...about, reason: policy.reason });
   }
@@ -548,7 +550,7 @@ async function runAppTool(
       sub: principal.userId,
       email: principal.email,
       orgId: principal.organizationId,
-      orgRole: principal.orgRole,
+      orgRole: appPrincipal.orgRole,
       orgName: principal.organizationName,
     },
     audience: app.audience,

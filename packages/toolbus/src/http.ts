@@ -280,6 +280,7 @@ function viewOf(context: McpRequestContext): ToolBusView {
 function hostOf(deps: ToolBusDeps): BuiltinHostOptions {
   return {
     workspace: deps.workspace !== undefined,
+    ...(deps.workspace?.supports ? { workspaceSupports: deps.workspace.supports } : {}),
     providers: deps.workspace?.providers === true,
   };
 }

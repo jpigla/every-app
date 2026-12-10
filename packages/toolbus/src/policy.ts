@@ -14,7 +14,7 @@
  * nothing about the tool leaks.
  */
 import type { ToolRisk } from "@every-app/sdk/internal";
-import type { McpAccess, McpPrincipal, WorkspaceRole } from "./types";
+import type { McpAccess, McpPrincipal, ToolBusApp, WorkspaceRole } from "./types";
 
 export type ToolPolicyDecision =
   | { action: "allow" }
@@ -69,4 +69,9 @@ export function evaluateToolPolicy(
     return { action: "hide", reason: "read_only_connection" };
   }
   return { action: "allow" };
+}
+
+/** An app role never confers a role on the workspace or another app. */
+export function principalForApp(principal: McpPrincipal, app: ToolBusApp): McpPrincipal {
+  return app.appRole === undefined ? principal : { ...principal, orgRole: app.appRole };
 }

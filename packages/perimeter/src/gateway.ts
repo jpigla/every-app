@@ -117,6 +117,8 @@ export interface GatewayDeps {
   env: Record<string, unknown>;
   registry: AppRegistry;
   authenticator: SessionAuthenticator;
+  /** An opt-in exception for exact anonymous embed page routes. */
+  publicFrame?: boolean;
   /** RS256 private key PEM for minting identity JWTs. */
   privateKeyPem: string;
   /** `iss` claim — the gateway's own URL. */
@@ -933,6 +935,7 @@ async function proxyToApp(
       url.pathname,
       deps.thirdParty ? stripThirdPartyAppHeaders(response) : response,
     ),
+    { publicFrame: deps.publicFrame === true && mode === "public" },
   );
   proxied.headers.append(
     "server-timing",

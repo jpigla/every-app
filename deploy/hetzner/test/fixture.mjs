@@ -9,6 +9,8 @@ import pg from "pg";
 import { application, createAi, parseApps, parseMcpClients, serverFor } from "../dist/gateway.mjs";
 import { probeHandler } from "../dist/probe.mjs";
 import { createOidc } from "../src/oidc.mjs";
+import { oauthStore, parseMcpRedirects } from "../src/workspace-mcp-oauth.mjs";
+import { mcpStore } from "../src/openseo-mcp.mjs";
 import { migrate, store } from "../src/store.mjs";
 
 export const host = "portal.example.test";
@@ -25,7 +27,7 @@ export async function listen(server) {
   return server.address().port;
 }
 
-export async function fixture({ mcpClients: registrations } = {}) {
+export async function fixture({ mcpRedirects, workspaceMcp, fetchTools, publicReports, mcpClients: registrations } = {}) {
   if (!database) throw new Error("Provide ARD_TEST_DATABASE_URL pointing to a disposable PostgreSQL cluster");
   const admin = new pg.Pool({ connectionString: database });
   const name = "ard_test_" + randomUUID().replaceAll("-", "");
@@ -34,7 +36,7 @@ export async function fixture({ mcpClients: registrations } = {}) {
   uri.pathname = "/" + name;
   const pool = new pg.Pool({ connectionString: uri.href });
   const codes = new Map(), received = [];
-  let claimOverrides = {}, failSignature = false;
+  let claimOverrides = {}, failSignature = false, redirects = mcpRedirects;
   const identity = makeKey();
   const key = identity.privateKey.export({ type: "pkcs8", format: "pem" });
   const publicKey = identity.publicKey;
@@ -113,6 +115,15 @@ export async function fixture({ mcpClients: registrations } = {}) {
     received.push({ path: req.url, headers: req.headers });
     res.setHeader("Set-Cookie", "__Host-ard_session=app; Path=/; Secure");
     res.setHeader("Clear-Site-Data", '"cookies"');
+    if (publicReports && /^\/e\/[a-z]{32}$/.test(req.url)) {
+      res.removeHeader("Set-Cookie");
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "content-security-policy": "default-src 'none'; frame-ancestors *",
+      }).end("<p>Anonymous widget fixture</p>");
+      return;
+    }
+    if (mcpRedirects && req.url === "/mcp") return res.end("OpenSEO fixture");
     return probe(req, res);
   });
   function assertEqualProtocol(version) {
@@ -143,15 +154,26 @@ export async function fixture({ mcpClients: registrations } = {}) {
   const aiServer = serverFor(ai, { privateBinding: true });
   const aiPort = await listen(aiServer);
   const backendPort = await listen(backend);
+  if (workspaceMcp) Object.assign(apps.get(appHost), { mcpTools: true, adminGroup: "probe-admin" });
   apps.get(appHost).upstream = new URL(`http://127.0.0.1:${backendPort}`);
+  if (mcpRedirects) {
+    const seoApp = parseApps(host, '[{"id":"openseo","name":"OpenSEO","target":"http://10.89.20.2:8080"}]')
+      .get("openseo." + host);
+    seoApp.upstream = apps.get(appHost).upstream;
+    apps.set(seoApp.hostname, seoApp);
+  }
   const makeServer = () => serverFor(application({
-    baseHost: host, apps, settings, key, db, mcpClients, provider: createOidc(settings, db, async () => config),
+    baseHost: host, apps, settings, key, db, mcpClients, workspaceMcp, fetchTools, publicReports,
+    ...(mcpRedirects ? { mcpDb: mcpStore(pool), mcpOAuthDb: oauthStore(pool),
+      mcpRedirects: parseMcpRedirects(JSON.stringify(redirects)) } : {}),
+    provider: createOidc(settings, db, async () => config),
   }), { recheckMs: 100 });
   let server = makeServer();
   const port = await listen(server);
   return {
     port, backendPort, aiPort, db, pool, received, wsHeaders, toolCalls, aiCalls, publicKey, authorize,
-    async restartGateway() {
+    async restartGateway({ newRedirects = redirects } = {}) {
+      redirects = newRedirects;
       server.closeWebSockets();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
@@ -170,9 +192,10 @@ export async function fixture({ mcpClients: registrations } = {}) {
       for (const ws of wsBackend.clients) ws.terminate();
       aiServer.closeAllConnections();
       await Promise.all([server, backend, aiServer].map((s) => new Promise((resolve) => s.close(resolve))));
-      await pool.end();
-      try { await admin.query(`DROP DATABASE ${name}`); }
-      finally { await admin.end(); }
+      try {
+        await pool.end();
+        await admin.query(`DROP DATABASE ${name}`);
+      } finally { await admin.end(); }
     },
   };
 }

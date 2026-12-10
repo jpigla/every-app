@@ -3,6 +3,7 @@ WORKDIR /src/deploy/hetzner
 COPY deploy/hetzner/package*.json ./
 RUN npm ci --no-audit --no-fund
 COPY packages/sdk/src /src/packages/sdk/src
+COPY packages/toolbus/src /src/packages/toolbus/src
 COPY packages/perimeter/src /src/packages/perimeter/src
 COPY packages/toolbus/src /src/packages/toolbus/src
 COPY deploy/hetzner/build.mjs .
