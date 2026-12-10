@@ -11,7 +11,8 @@ import { clearSession, createOidc, readCookie } from "./oidc.mjs";
 import { migrate, store } from "./store.mjs";
 import { bearer, escape, tokensPage } from "./pat.mjs";
 import { createAi, loadAiConfig, parseAiPolicy } from "./ai.mjs";
-export { createAi };
+export { createAi, parseMcpClients };
+import { createMcpOAuth, parseMcpClients } from "./mcp-oauth.mjs";
 import { createMcp } from "./mcp.mjs";
 import { attachWebSockets } from "./websocket.mjs";
 
@@ -46,12 +47,13 @@ export function parseApps(baseHost, json) {
   return apps;
 }
 
-function portal(apps) {
+function portal(apps, oauth) {
   const links = apps.map((app) => `<li><a href="https://${app.hostname}/">${escape(app.manifest.name)}</a></li>`).join("");
   return new Response(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>ARD SEO-Toolbox</title><h1>ARD SEO-Toolbox</h1>
 ${links ? `<ul>${links}</ul>` : "<p>Für dieses Konto sind keine Apps freigegeben.</p>"}
 <p><a href="/_ard/tokens">Persönliche Zugriffstoken</a></p>
+${oauth ? '<p><a href="/_ard/mcp-connections">MCP-Verbindungen</a></p>' : ""}
 <form method="post" action="/_ard/logout"><button>Aus Toolbox abmelden</button></form></html>`, { headers: {
     "content-type": "text/html; charset=utf-8",
     // Browsers send Origin: null on a form POST from a no-referrer page.
@@ -96,9 +98,10 @@ async function fetchApp(request, app) {
   return new Response(response.body, { status: response.status, headers: safe });
 }
 
-export function application({ baseHost, apps, settings, key, db, provider = settings && createOidc(settings, db) }) {
+export function application({ baseHost, apps, settings, key, db, mcpClients, provider = settings && createOidc(settings, db) }) {
   const issuer = `https://${baseHost}`;
-  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps });
+  const oauth = settings && mcpClients?.size ? createMcpOAuth({ issuer: settings.issuer, base: issuer, db, clients:mcpClients }) : null;
+  const mcp = settings && createMcp({ db, settings, signing: { issuer, privateKeyPem: key }, apps, oauth });
   function credential(request) {
     const pat = bearer(request);
     if (!settings || (request.headers.has("authorization") && (!pat || request.headers.has("cookie")))) return null;
@@ -141,12 +144,20 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     }
     if (!app && !isPortal) return new Response("Not found", { status: 404 });
     if (!PROXIED_METHODS.has(request.method)) return new Response(null, { status: 405 });
+    const session = () => db.session(readCookie(request), host, settings.issuer);
+    if (isPortal && provider) {
+      if (url.pathname === "/mcp") return mcp(request);
+      if (oauth) {
+        const response = await oauth.route(request, session, (returnTo) => provider.login(url.origin,returnTo));
+        if (response) return response;
+      }
+    }
     const hasAuth = request.headers.has("authorization");
     const clientToken = bearer(request);
     if (hasAuth && request.headers.has("cookie")) return new Response(null, { status: 401 });
     if (app && hasAuth && !clientToken) return new Response(null, { status: 401 });
     if (!SAFE.has(request.method) && request.headers.get("origin") !== url.origin &&
-        !((app || (isPortal && url.pathname === "/mcp")) && clientToken && !request.headers.has("origin"))) {
+        !(app && clientToken && !request.headers.has("origin"))) {
       return new Response("Origin nicht erlaubt", { status: 403 });
     }
     if (!provider) return new Response("OIDC ist noch nicht eingerichtet", { status: 503 });
@@ -155,7 +166,6 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       return provider.login(url.origin, url.searchParams.get("return_to"));
     }
     if (url.pathname === "/_ard/callback" && request.method === "GET") return provider.callback(request);
-    const session = () => db.session(readCookie(request), host, settings.issuer);
     if (url.pathname === "/_ard/logout" && request.method === "POST") {
       const row = await session();
       if (row) await db.logout(row);
@@ -164,7 +174,6 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
     if (isPortal && url.pathname === "/_ard/signed-out" && request.method === "GET") {
       return new Response("Aus der ARD SEO-Toolbox abgemeldet.", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
-    if (isPortal && url.pathname === "/mcp") return mcp(request);
     if (url.pathname === "/api/ai" || url.pathname.startsWith("/api/ai/")) return new Response(null, { status: 404 });
     if (isPortal && url.pathname === "/_ard/tokens") {
       const row = !hasAuth && await session();
@@ -184,7 +193,7 @@ export function application({ baseHost, apps, settings, key, db, provider = sett
       if (!row) return provider.login(url.origin, "/");
       const visible = await Promise.all([...apps.values()].map(async (entry) =>
         await db.mayOpen(row, entry.appId) ? entry : null));
-      return portal(visible.filter(Boolean));
+      return portal(visible.filter(Boolean),oauth);
     }
     if (request.headers.has("upgrade")) {
       return new Response(null, { status: 400 });
@@ -286,11 +295,14 @@ async function main() {
   if (!!issuer !== !!id || (issuer && new URL(issuer).protocol !== "https:")) throw new Error("Invalid OIDC settings");
   const settings = issuer ? { issuer, id, secret: (await readFile("/run/portal/oidc-secret", "utf8")).trim() } : null;
   if (settings && !settings.secret) throw new Error("Missing OIDC client secret");
-  const server = serverFor(application({ baseHost, apps, settings, key, db }));
+  let mcpClients;
+  try { mcpClients = parseMcpClients(await readFile("/run/portal/mcp-oauth-clients.json","utf8"),apps); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  const server = serverFor(application({ baseHost, apps, settings, key, db, mcpClients }));
   // The host publishes only port 8080. The SDK binding uses this private
   // listener over the per-app Podman network.
   const ai = [...apps.values()].some((app) => app.ai)
-    ? serverFor(createAi({ baseHost, apps, db, settings, key, config: await loadAiConfig(new URL("file:///run/portal/")) }), { privateBinding: true })
+    ? serverFor(createAi({ baseHost, apps, db, settings, key, mcpClients, config: await loadAiConfig(new URL("file:///run/portal/")) }), { privateBinding: true })
     : null;
   ai?.listen(8081, "0.0.0.0");
   server.listen(8080, "0.0.0.0");

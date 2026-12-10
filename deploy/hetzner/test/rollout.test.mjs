@@ -23,6 +23,10 @@ printf '%s %s\n' "$name" "$*" >> calls
 case "$name:$*" in
   'podman:image inspect ghcr.io/jpigla/every-app-hetzner:main --format {{.Id}}') echo candidate ;;
   'podman:image inspect localhost/ard-toolbox:active --format {{.Id}}') echo previous ;;
+  'podman:image inspect localhost/ard-toolbox:rollback --format {{.Id}}') echo historical ;;
+  'podman:image inspect ghcr.io/jpigla/every-app-hetzner:main --format {{index .Labels "org.opencontainers.image.revision"}}')
+    echo "\${TEST_REVISION:-bad}" ;;
+
   backup.sh:*) exit "\${TEST_BACKUP_EXIT:-0}" ;;
   curl:*) exit "\${TEST_CURL_EXIT:-0}" ;;
 esac
@@ -67,5 +71,30 @@ esac
   assert.deepEqual(await readCalls(), expected.slice(0, 3));
   assert.equal((await run({}, ["--once"])).status, 0);
   assert.deepEqual(await readCalls(), expected);
+
+  const revision = "a".repeat(40);
+  assert.equal((await run({ ARD_EXPECTED_REVISION:revision }, ["--once"])).status,1);
+  assert.equal((await readCalls()).some((line) => /backup|tag |restart/.test(line)),false);
+  assert.equal((await run({ ARD_EXPECTED_REVISION:revision, TEST_REVISION:revision }, ["--once"])).status,0);
+  assert.equal((await run({ TEST_BACKUP_EXIT:"42" }, ["--rollback"])).status,42);
+  assert.equal((await readFile(join(root,"config/enable-auto-deploy"),"utf8")).trim(),"enabled");
+  assert.equal((await run({}, ["--rollback"])).status,0);
+  assert.deepEqual(await readCalls(),[
+    "podman image inspect localhost/ard-toolbox:rollback --format {{.Id}}",
+    "podman image inspect localhost/ard-toolbox:active --format {{.Id}}",
+    "backup.sh ",
+    "podman tag historical localhost/ard-toolbox:active",
+    "systemctl --user restart ard-toolbox.service",
+    expected.at(-1),
+  ]);
+  assert.equal((await readFile(join(root,"config/auto-deploy-paused"),"utf8")).trim(),"enabled");
+  assert.equal((await run()).status,0);
+  assert.deepEqual(await readCalls(),[]);
+  assert.equal((await run({ TEST_CURL_EXIT:"22" }, ["--rollback"])).status,1);
+  assert.deepEqual((await readCalls()).slice(-3),[
+    "podman tag previous localhost/ard-toolbox:active",
+    "systemctl --user restart ard-toolbox.service",
+    expected.at(-1),
+  ]);
 
 });

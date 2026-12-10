@@ -41,15 +41,17 @@ export function attachWebSockets(server, toRequest, authorize, { recheckMs = 5_0
       if (!result.target) return reject(socket, result.status, "Upgrade Refused");
       const upstream = new WebSocket(result.target, protocols, { ...options, headers: result.headers,
         handshakeTimeout: 5_000, followRedirects: false });
-      let downstream, checker;
+      let downstream, checker, closing, revoking = false;
       const stop = () => {
         clearInterval(checker);
+        clearTimeout(closing);
         upstream.terminate();
         downstream?.terminate();
         socket.destroy();
       };
       socket.once("close", stop);
       upstream.on("error", () => {
+        if (revoking) return;
         if (!downstream) return reject(socket, 502, "Bad Gateway");
         stop();
       });
@@ -61,13 +63,24 @@ export function attachWebSockets(server, toRequest, authorize, { recheckMs = 5_0
             downstream = client;
             clearTimeout(timeout);
             let checking = false;
+            const revoke = () => {
+              if (revoking) return;
+              revoking = true;
+              clearInterval(checker);
+              // Stop app traffic immediately, but send a WS close frame before
+              // tearing down TCP (TLS intermediaries may mask a bare reset).
+              upstream.terminate();
+              client.close(1008, "Access revoked");
+              closing = setTimeout(stop, 2000);
+            };
             checker = setInterval(async () => {
               if (checking) return;
               checking = true;
-              try { if (!await result.stillAllowed()) stop(); }
-              catch { stop(); } finally { checking = false; }
+              try { if (!await result.stillAllowed()) revoke(); }
+              catch { revoke(); } finally { checking = false; }
             }, recheckMs);
             const forward = (receiver) => (data, binary) => {
+              if (revoking) return;
               if (receiver.readyState !== WebSocket.OPEN || receiver.bufferedAmount > MAX_MESSAGE) return stop();
               receiver.send(data, { binary }, (error) => { if (error) stop(); });
             };
@@ -79,7 +92,7 @@ export function attachWebSockets(server, toRequest, authorize, { recheckMs = 5_0
           });
         } catch { stop(); }
       });
-      upstream.on("close", () => { if (downstream) stop(); });
+      upstream.on("close", () => { if (downstream && !revoking) stop(); });
     })().catch(() => reject(socket, 503, "Service Unavailable"));
   });
   const drain = () => { for (const socket of clients) socket.destroy(); };

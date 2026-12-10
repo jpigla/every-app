@@ -19,7 +19,7 @@ const document = (body) => new Response(
 );
 const allowedField = (value) => value && value.length === 1;
 
-async function readForm(request) {
+export async function readForm(request) {
   if (request.headers.get("content-type")?.split(";", 1)[0].trim() !== "application/x-www-form-urlencoded" || !request.body) return null;
   let length = 0;
   let text = "";

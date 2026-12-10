@@ -66,7 +66,7 @@ async function readJson(request) {
 
 // Deliberately first-party, fixed origins. Do not follow redirects, forward
 // user-supplied headers, or offer management endpoints of a provider.
-export function createAi({ baseHost, apps, db, settings, key, config, fetcher = fetch }) {
+export function createAi({ baseHost, apps, db, settings, key, config, mcpClients, fetcher = fetch }) {
   const issuer = `https://${baseHost}`;
   const publicKeys = [createPublicKey(key).export({ format: "pem", type: "spki" })];
   return async (request) => {
@@ -83,6 +83,11 @@ export function createAi({ baseHost, apps, db, settings, key, config, fetcher = 
     if (user.orgId !== "ard" || !await db.mayOpen({ issuer: settings.issuer, subject: user.id }, app.appId)) return reply(403, "no_app_access");
     if (user.actor.sub.startsWith("pat:") && !await db.activePatFor(
       user.actor.sub.slice(4), settings.issuer, user.id, app.appId)) return reply(401, "identity_revoked");
+    if (user.actor.sub.startsWith("oauth:")) {
+      const row = await db.activeMcpOauthTokenFor(user.actor.sub.slice(6), settings.issuer, user.id, app.appId);
+      const client = row && mcpClients?.get(row.client_id);
+      if (!client || client.app !== app.appId || (row.scope !== "mcp:read" && !client.write)) return reply(401, "identity_revoked");
+    }
     const path = /^\/api\/ai\/([a-z]+)\/v1\/(chat\/completions|embeddings)$/.exec(url.pathname);
     if (request.method !== "POST" || !path || url.search) return reply(404, "ai_route_not_allowed");
     if (!app.ai) return reply(403, "provider_not_allowed");

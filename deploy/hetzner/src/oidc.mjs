@@ -23,7 +23,7 @@ export function safeReturn(origin, value) {
   if (!value?.startsWith("/") || value.startsWith("//")) return "/";
   try {
     const url = new URL(value, origin);
-    return url.origin === origin && (!url.pathname.startsWith("/_ard/") || url.pathname === "/_ard/tokens")
+    return url.origin === origin && (!url.pathname.startsWith("/_ard/") || ["/_ard/tokens","/_ard/mcp-connections"].includes(url.pathname))
       ? url.pathname + url.search : "/";
   } catch {
     return "/";

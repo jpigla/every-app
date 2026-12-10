@@ -6,9 +6,9 @@ Dieser Port nutzt EveryApps Perimeter, Identitätsformat und ToolBus. Der Betrie
 | --- | --- | --- |
 | Identität und Zugriff | authentik/OIDC mit PKCE, bestätigter Adresse und MFA, Host-Sitzungen, Einzel- und Gruppenfreigaben, laufender Rechteentzug über PostgreSQL | Kein Better-Auth-Account- und Organisationsmodell, kein Cloudflare Access. Benutzerimport, Rollenwechsel, Mehrmandantenbetrieb und IdP-Gruppensynchronisation fehlen. IdP-Sperren allein ersetzen nicht den Mitgliedsentzug im Gateway. |
 | App-HTTP | Privater App-Host, signierte SDK-Identität, Header- und Origin-Grenzen, Launcher | Keine manifestgesteuerten öffentlichen bzw. PAT-only-Routen, App-Cookies, Browser-Installer, native OAuth-/App-Clients oder Assets-/App-Settings-Parität. |
-| WebSockets | Explizit je App aktiviert. Gateway prüft Konto, App-Freigabe, Origin und gegebenenfalls PAT beim Upgrade. Nur die vom Gateway signierte Identität erreicht den Backend-Handshake. | Keine durchgereichten Cookies, beliebigen Header oder Kompression. Das Gateway unterstützt vollständige Nachrichten bis 1 MiB, bis zu 128 gleichzeitige Verbindungen pro Prozess sowie ausgehandelte Subprotokolle. Bestehende Verbindungen werden spätestens nach der nächsten 5-Sekunden-Prüfung geschlossen, wenn die Berechtigung erloschen ist. |
+| WebSockets | Explizit je App aktiviert. Gateway prüft Konto, App-Freigabe, Origin und gegebenenfalls PAT beim Upgrade. Nur die vom Gateway signierte Identität erreicht den Backend-Handshake. | Keine durchgereichten Cookies, beliebigen Header oder Kompression. Das Gateway unterstützt vollständige Nachrichten bis 1 MiB, bis zu 128 gleichzeitige Verbindungen pro Prozess sowie ausgehandelte Subprotokolle. Bei der nächsten 5-Sekunden-Prüfung sperrt das Gateway die weitere Übertragung, trennt das Backend und sendet dem Client einen WebSocket-Schließframe (1008). |
 | Persönliche Token | Erstellung aus einer OIDC-Sitzung, beim Erstellen genau einmal sichtbar, nur SHA-256-Digest in PostgreSQL, auf eine App begrenzt, 30 Tage Gültigkeit. Vollzugriff oder nur lesende Tools. Ablauf, Widerruf, Mitgliedssperre und App-Freigabe werden serverseitig geprüft. | Kein organisationsweiter PAT, kein Wahl-Ablauf oder Deploy-Key. Browserverwaltung für eigene Token. Keine PAT- oder OAuth-Verbindung darf ein neues PAT ausstellen. CLI/MCP-Verwaltung der Token bleibt offen. |
-| MCP und ToolBus | Bearer-geschützter Hub unter `/mcp`, App-Katalog und SDK-Toolaufrufe mit signierter, app-spezifischer Identität. Gemeinsamer ToolBus prüft Schemas und Scopes. Prüfjournal ohne Rohargumente und Secrets. | Kein MCP OAuth/Consent/Discovery, entfernte MCP-Provider-Apps, organisationsweite Verwaltungswerkzeuge, persistentes Audit oder Live-Abonnements für Katalogänderungen. Kataloge werden pro App bis zu 30 Sekunden gecacht. |
+| MCP und ToolBus | Bearer-geschützter Hub unter `/mcp`, App-Katalog und SDK-Toolaufrufe mit signierter, app-spezifischer Identität. Gemeinsamer ToolBus prüft Schemas und Scopes. Prüfjournal ohne Rohargumente und Secrets. Optional OAuth mit Discovery, PKCE, Zustimmung und Widerruf für vorregistrierte Clients. | Keine dynamische Client-Registrierung, keine Refresh-Tokens, entfernten MCP-Provider-Apps, organisationsweiten Verwaltungswerkzeuge, persistentes Audit oder Live-Abonnements für Katalogänderungen. Kataloge werden pro App bis zu 30 Sekunden gecacht. |
 | KI | Privater SDK-Binding-Endpunkt für Text-Chat und einfache Embeddings. OpenAI-kompatible Schnittstellen von OpenAI, OpenRouter, Groq und Mistral. App- und Modellfreigabe, aktuelles ACL, Host- und JWT-Audience-Bindung, tägliches App-Anfragelimit in PostgreSQL. | Keine Cloudflare AI Gateway- oder Workers-AI-Anbindung, keine native Anthropic-, Gemini- oder Cohere-Schnittstelle, keine multimodalen Nachrichten, Tool-Calls, Responses API, Kosten-/Tokenabrechnung oder Dollarbudgets. Anbieter und Modelle müssen separat verifiziert werden. |
 | Verwaltung | SSH-Betriebswerkzeug für Mitglied, Einzel- und Gruppenfreigaben. OIDC-Verwaltung über authentik. Registrierung, Geheimnisse, Providerfreigaben und OCI-Deployment durch den Betrieb. | Keine vollständige Workspace-Adminoberfläche, CLI/MCP-Admin-Parität, Apps-/Provider-Setup-Assistenten, Fremd-OAuth-Verbindungen, Workspace-Events, E-Mail, Telemetrie, Linked Dev oder app-interne Cloudflare-Ressourcen wie D1/R2/DO. |
 
@@ -41,3 +41,28 @@ const EVERY_APP_GATEWAY = {
 ```
 
 Die App ruft `createGatewayFetch({ env: { EVERY_APP_GATEWAY }, for: incomingRequest })` auf. `incomingRequest` muss der bereits vom Gateway signierte und in der App verifizierte Request sein. Ohne signierten Nutzerkontext (zum Beispiel Scheduler) ist dieses Binding absichtlich nicht nutzbar. Es nimmt keine vom App-Client oder URL-Parametern gesetzte App-Identität an.
+
+
+## MCP OAuth für vorregistrierte Clients
+
+Ohne `config/gateway/mcp-oauth-clients.json` bleibt OAuth deaktiviert. PATs funktionieren unabhängig davon. Der Gateway ist der OAuth-Autorisierungsserver für seinen eigenen MCP-Endpunkt und delegiert nur die Browser-Anmeldung an authentik. Für MCP gelten die eigene Zustimmung und die lokale App-Freigabe. Tokens von authentik, anderen OAuth-Diensten oder einer anderen Resource werden nicht als MCP-Bearer akzeptiert.
+
+Die Betriebsdatei enthält nur öffentliche Client-Metadaten. Pro Client eine ToolBus-fähige App und exakte Redirect-URIs registrieren. HTTP ist nur für `127.0.0.1` oder `[::1]` mit festem Port erlaubt. Keine Wildcards oder Fremd-URLs aus Client-Requests übernehmen.
+
+```json
+[
+  {
+    "id": "ard-tool-client",
+    "app": "probe",
+    "name": "ARD Tool-Client",
+    "redirects": ["http://127.0.0.1:8123/callback"],
+    "write": false
+  }
+]
+```
+
+Der Client entdeckt den Autorisierungsserver über `/.well-known/oauth-protected-resource/mcp` und `/.well-known/oauth-authorization-server`. Er verwendet Authorization Code mit PKCE S256 (kein Client-Secret), `resource=https://<portal>/mcp`, `state` und `scope=mcp:read`. Wenn der Betrieb den Client ausdrücklich zum Schreiben freigibt, kann er `mcp:read mcp:write` zur Zustimmung vorlegen. Dieselbe Resource und dieselbe Redirect-URI sind beim Code-Tausch Pflicht. Browser-Anmeldung alleine erteilt keine Zustimmung.
+
+Der Code ist einmalig und zwei Minuten gültig. Ein Access-Token gilt eine Stunde und nur für MCP und die registrierte App. Nutzer können unter „MCP-Verbindungen“ eigene Tokens widerrufen, Clients über den Discovery-Endpunkt `revocation_endpoint`. Widerruf und Mitgliedssperre wirken auf die nächste Prüfung. App-Freigaben werden bei jedem Zugriff neu geprüft. App-gebundene MCP-Zugangsdaten erhalten bewusst keine Workspace- oder Kontoverwaltung. Clients, die dynamische Registrierung, wechselnde Loopback-Ports oder Refresh-Tokens voraussetzen, benötigen einen anderen Anmeldeweg (etwa PAT, falls unterstützt). Vor produktiver Aktivierung Redirect-URIs mit dem tatsächlichen Client prüfen und Timeouts sowie Limits am Edge auch für `/oauth/mcp/*` überwachen.
+
+[MCP-Referenz zur Resource-Bindung und Discovery](https://ts.sdk.modelcontextprotocol.io/v2/serving/authorization)

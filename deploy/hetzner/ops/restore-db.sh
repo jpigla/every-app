@@ -16,6 +16,9 @@ BEGIN
   IF to_regclass('public.personal_tokens') IS NOT NULL THEN
     TRUNCATE personal_tokens;
   END IF;
+  IF to_regclass('public.mcp_oauth_tokens') IS NOT NULL THEN
+    TRUNCATE mcp_oauth_tokens, mcp_oauth_codes;
+  END IF;
 END;
 $$;
 SQL
