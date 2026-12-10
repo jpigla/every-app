@@ -16,9 +16,25 @@ Der erste Start migriert PostgreSQL und lädt die Standard-Blueprints. Die HTTP-
 
 ## Vor öffentlichem Betrieb
 
-- Im ALL-INKL-DNS einen A-Record für `auth.ard.jpigla.de` auf `167.233.136.229` setzen. Das auf Traefiks IP beschränkte Relay ist bereits eingerichtet. Sobald DNS und die Zugangsregeln bereit sind, den [separaten HTTPS-Router](../ops/traefik.authentik.example.yml) einrichten. Ein Test über das Relay aus Traefiks Netz mit dem vorgesehenen Host und HTTPS-Forwarded-Header ergab bereits den erwarteten HTTPS-Issuer. Die öffentlichen Ports bleiben bei Traefik. Bei Terminierung am Proxy den tatsächlichen Proxy-Pfad und die kleinstmögliche Liste vertrauenswürdiger Proxy-Adressen konfigurieren und Host sowie Weiterleitungs-Header prüfen.
-- Den vertraulichen OIDC-Provider mit exakt `https://ard.jpigla.de/_ard/callback`, RS256 und `openid profile email` konfigurieren bzw. kontrollieren. Richtlinien für Portalzugang und MFA setzen. Das mitgelieferte email-Mapping setzt `email_verified=false`. Nur für verlässlich verifizierte Identitätsquellen ein eigenes Mapping mit `email_verified=true` verwenden. Das Portal akzeptiert sonst keinen Login. Keine Änderung der Portal-Laufzeit vor funktionierender Discovery über gültiges TLS.
-- Den Issuer und die Client-ID in der privaten Toolbox-Konfiguration hinterlegen. Das Client-Secret ausschließlich in `/srv/apps/ard-toolbox/config/gateway/oidc-secret` ablegen. Positive und negative Anmeldung, Freigabe und Rechteentzug über HTTPS prüfen.
+- Der ALL-INKL-A-Record für `auth.ard.jpigla.de` und der [separate HTTPS-Router](../ops/traefik.authentik.example.yml) sind eingerichtet. Das Relay bleibt auf Traefiks IP beschränkt. Der öffentliche OIDC-Discovery-Endpunkt ist über gültiges TLS erreichbar und meldet den erwarteten HTTPS-Issuer. Die öffentlichen Ports bleiben bei Traefik. Bei Terminierung am Proxy den tatsächlichen Proxy-Pfad und die kleinstmögliche Liste vertrauenswürdiger Proxy-Adressen konfigurieren und Host sowie Weiterleitungs-Header prüfen.
+- Den vertraulichen OIDC-Provider mit exakt `https://ard.jpigla.de/_ard/callback`, RS256 und `openid profile email` konfigurieren bzw. kontrollieren. Richtlinien für Portalzugang und MFA setzen. Das Standard-Mapping wurde für diesen Provider durch die unten beschriebene administrierte Freigabe ersetzt. Ohne einzeln hinterlegten Nachweis bleibt `email_verified=false`, und das Portal lehnt die Anmeldung ab. Keine Änderung der Portal-Laufzeit vor funktionierender Discovery über gültiges TLS.
+- Issuer und Client-ID sind in der privaten Toolbox-Konfiguration eingetragen. Das Client-Secret liegt ausschließlich in den privaten Konfigurationsdateien auf dem Server. Positive und negative Anmeldung, Freigabe und Rechteentzug wurden mit wegwerfbaren Konten über öffentliches HTTPS geprüft. Reale Konten müssen noch einzeln freigegeben werden.
 - Den IdP mit `/srv/apps/ard-authentik/ops/backup.sh` separat von der Portal-Datenbank sichern. Das Skript liest `config/age-recipients` (oder `ARD_AGE_RECIPIENTS`) und speichert nur verschlüsselte Datenbank- und Datei-Archive unter `backups/`. Bei Änderungen an IdP-Dateien ein Wartungsfenster wählen, wenn DB und Dateien gemeinsam einen konsistenten Stand darstellen müssen. Benötigt werden ein authentik-DB-Dump, persistente Daten und die private Konfiguration inklusive `AUTHENTIK_SECRET_KEY`. Produktiven age-Empfänger und externes Sicherungsziel festlegen und Restore üben.
 
 Quellen: [authentik-Installation](https://docs.goauthentik.io/install-config/install/docker-compose/), [Bootstrap](https://docs.goauthentik.io/install-config/automated-install/), [Reverse Proxy](https://docs.goauthentik.io/install-config/reverse-proxy/).
+
+
+## Portal-Freigaben verwalten
+
+Für den gepinnten authentik-Stand aktualisiert `portal-policy.py` ausschließlich den Provider `ard-toolbox`. Als Dienstkonto anwenden:
+
+```sh
+podman exec -i ard-authentik-worker ak shell -c 'import sys; exec(sys.stdin.read())' < portal-policy.py
+```
+
+Der dedizierte Autorisierungsflow verlangt einen bereits eingerichteten TOTP-Authenticator auch bei bestehender authentik-Sitzung. Er verändert die Standard-Anmeldung nicht. Nutzer richten TOTP vor der Portal-Freigabe in authentik ein.
+
+- Ein Administrator nimmt die berechtigte Person in **ARD Toolbox Access** auf.
+- Erst nach einem unabhängigen Nachweis der E-Mail-Adresse trägt der Administrator in den Gruppenattributen unter `ard_verified_emails` die exakte Adresse je authentik-User-UUID ein. Die Mapping-Regel vergleicht den hinterlegten Wert mit der aktuellen Konto-Adresse. Fehlende Einträge und nachträgliche Adressänderungen ergeben `email_verified=false`. Keine pauschale Domänen- oder Selbstbestätigung.
+- Zusätzlich muss der Issuer mit dem exakten OIDC-`sub` als Mitglied im Gateway registriert werden. Der Provider verwendet weiterhin authentiks `hashed_user_id` (`user.uid`), nicht die E-Mail-Adresse und nicht die UUID des E-Mail-Verzeichnisses.
+- Für sofortigen Entzug im Gateway App-Freigabe entziehen oder das Gateway-Mitglied deaktivieren und Sitzungen löschen. Auch die authentik-Gruppenfreigabe und gegebenenfalls den hinterlegten E-Mail-Nachweis entfernen. Ein IdP-Gruppenentzug allein beendet bestehende Gateway-Sitzungen nicht sofort.
