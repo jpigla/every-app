@@ -33,12 +33,13 @@ esac
   const env = { ...process.env, ARD_TOOLBOX_ROOT: root, PATH: `${bin}:${process.env.PATH}` };
   const readCalls = async () => (await readFile(join(root, "calls"), "utf8"))
     .trimEnd().split("\n").filter((line) => !line.startsWith("flock "));
-  const run = async (overrides = {}) => {
+  const run = async (overrides = {}, args = []) => {
     await writeFile(join(root, "calls"), "");
-    return spawnSync("bash", [script], { env: { ...env, ...overrides }, encoding: "utf8" });
+    return spawnSync("bash", [script, ...args], { env: { ...env, ...overrides }, encoding: "utf8" });
   };
   assert.equal((await run()).status, 0);
   assert.deepEqual(await readCalls(), []);
+  assert.equal((await run({ TEST_BACKUP_EXIT: "42" }, ["--once"])).status, 42);
 
   await writeFile(join(root, "config/enable-auto-deploy"), "enabled\n");
   assert.equal((await run({ TEST_BACKUP_EXIT: "42" })).status, 42);
@@ -59,5 +60,6 @@ esac
   assert.equal((await run({ TEST_CURL_EXIT: "22" })).status, 1);
   assert.deepEqual(await readCalls(), [
     ...expected, "podman tag previous localhost/ard-toolbox:active", "systemctl --user restart ard-toolbox.service",
+    expected.at(-1),
   ]);
 });

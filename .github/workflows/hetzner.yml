@@ -50,7 +50,7 @@ jobs:
       - run: npx playwright test
         env:
           ARD_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
-      - run: for file in ops/*.sh; do bash -n "$file" || exit; done
+      - run: for file in ops/*.sh authentik/*.sh; do bash -n "$file" || exit; done
       - run: docker build --file Containerfile ../..
 
   publish:
